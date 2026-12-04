@@ -38,7 +38,7 @@ Nothing else needs to be installed: the package carries its own Python, and the 
 
 In the launcher, under **Installation**, choose your game package, then **Install**. For the full game, add your `.rap` under **Licences**. When it's done, **Game → Play** starts it.
 
-The launcher's menu is inspired by the PS3's, with its own art. It runs with keyboard, controller (XInput) or mouse, shows the installation's progress, and comes back when the game closes. The source is [launcher/launcher.cpp](launcher/launcher.cpp). `build_launcher.bat` builds it with the portable toolchain; the release ships it built, since it holds no game code.
+The launcher's menu is inspired by the PS3's, with its own art. It runs with keyboard, controller (XInput) or mouse, shows the installation's progress, and comes back when the game closes. Once the game is installed, **Play** shows the game's own icon, and while it is selected the game's background fills the screen, as on the PS3. Both are read from your installed copy (`game/base/C00` with the full licence, `game/base` for the trial); to use other pictures, put `art/cover.png` (320 x 176) and `art/background.png` (1920 x 1080) in the install folder. **Settings > Color scheme** changes the menu's colours, or lets them change each month like the PS3's. The source is [launcher/launcher.cpp](launcher/launcher.cpp). `build_launcher.bat` builds it with the portable toolchain; the release ships it built, since it holds no game code.
 
 ### DLC
 

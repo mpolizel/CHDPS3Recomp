@@ -5,7 +5,9 @@
  * The menu is inspired by the PS3's: categories in a row, their options in a
  * column, over moving waves. Everything here is drawn by this file (Direct2D
  * and DirectWrite, icons from the Segoe MDL2 Assets font that ships with
- * Windows 10/11); no console, game or Sony asset is involved.
+ * Windows 10/11); no console, game or Sony asset is shipped with it. Once the
+ * game is installed, Play shows the game's own icon and background, read from
+ * the player's copy (see "game art" below), as the PS3's menu does.
  *
  * It contains no game code, so it can be shipped built. The game itself is
  * built on the player's PC by tools/install.py, which this program runs with
@@ -26,6 +28,7 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <xinput.h>
+#include <wincodec.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -323,6 +326,7 @@ struct Item {
     wchar_t icon;
     std::function<std::wstring()> desc;
     std::function<void()> act;
+    bool cover = false;       // drawn with the game's icon (ICON0) instead of the glyph
 };
 struct Category {
     std::wstring label;
@@ -343,6 +347,46 @@ static bool g_hidden_for_game = false;
 static bool g_overlay = false;            // opened over the running game (F1 in the game)
 static bool g_started_for_settings = false;   // started by the game with --settings
 #define WM_APP_SHOW_SETTINGS (WM_APP + 2)    // the game's F1 (src/port_settings.c)
+
+// ------------------------------------------------------------- colour schemes
+//
+// Settings > Color scheme, like the PS3's theme colours: the background's
+// gradient, and the tint of the waves, highlights and dialogs. "Each month"
+// changes it with the calendar, as the PS3 does. Stored in config.ini
+// ([Launcher] Theme), which the game ignores.
+
+struct Rgb { float r, g, b; };
+struct Theme { const wchar_t* key; const wchar_t* label; Rgb top, mid, bottom, tint, panel; };
+static const Theme kThemes[] = {
+    {L"crimson", L"Crimson",  {0.22f, 0.05f, 0.10f}, {0.10f, 0.03f, 0.07f},  {0.03f, 0.015f, 0.03f}, {1.00f, 0.80f, 0.86f}, {0.07f, 0.025f, 0.045f}},
+    {L"blue",    L"Blue",     {0.05f, 0.13f, 0.32f}, {0.03f, 0.06f, 0.17f},  {0.01f, 0.02f, 0.05f},  {0.78f, 0.88f, 1.00f}, {0.025f, 0.04f, 0.085f}},
+    {L"green",   L"Green",    {0.06f, 0.21f, 0.10f}, {0.03f, 0.10f, 0.05f},  {0.01f, 0.03f, 0.015f}, {0.80f, 1.00f, 0.85f}, {0.025f, 0.06f, 0.035f}},
+    {L"purple",  L"Purple",   {0.17f, 0.07f, 0.27f}, {0.08f, 0.03f, 0.14f},  {0.025f, 0.01f, 0.04f}, {0.90f, 0.82f, 1.00f}, {0.05f, 0.03f, 0.08f}},
+    {L"gold",    L"Gold",     {0.27f, 0.18f, 0.04f}, {0.13f, 0.08f, 0.02f},  {0.04f, 0.025f, 0.01f}, {1.00f, 0.92f, 0.72f}, {0.07f, 0.05f, 0.02f}},
+    {L"teal",    L"Teal",     {0.03f, 0.20f, 0.22f}, {0.02f, 0.09f, 0.11f},  {0.01f, 0.03f, 0.035f}, {0.76f, 1.00f, 0.98f}, {0.02f, 0.06f, 0.065f}},
+    {L"silver",  L"Silver",   {0.20f, 0.20f, 0.22f}, {0.09f, 0.09f, 0.10f},  {0.02f, 0.02f, 0.025f}, {0.90f, 0.90f, 0.94f}, {0.05f, 0.05f, 0.055f}},
+};
+static const int kThemeCount = (int)(sizeof kThemes / sizeof kThemes[0]);
+// Each month's colour (January first), loosely after the PS3's calendar.
+static const int kMonthTheme[12] = {6, 4, 2, 0, 2, 3, 5, 1, 4, 3, 0, 0};
+
+static int g_theme = 0;          // the stored choice: an index into kThemes, or kThemeCount for "Each month"
+static int g_theme_drawn = -1;   // what g_bg was made for
+static const Theme* T = &kThemes[0];
+
+static int theme_index(const std::wstring& key)
+{
+    for (int i = 0; i < kThemeCount; ++i) if (_wcsicmp(kThemes[i].key, key.c_str()) == 0) return i;
+    return _wcsicmp(key.c_str(), L"monthly") == 0 ? kThemeCount : 0;
+}
+
+static int resolve_theme(int i)
+{
+    if (i < kThemeCount) return i;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return kMonthTheme[(st.wMonth + 11) % 12];
+}
 
 // ------------------------------------------------------------- settings
 
@@ -407,6 +451,19 @@ static void init_settings()
         {L"Interface", L"EscQuits", L"Esc closes the game", 0xE711, L"Off keeps a stray Esc from closing the game.",
          {{L"0", L"No"}, {L"1", L"Yes"}}, L"0", false},
     };
+    std::vector<std::pair<std::wstring, std::wstring>> themes;
+    for (const Theme& t : kThemes) themes.push_back({t.key, t.label});
+    themes.push_back({L"monthly", L"Each month (like the PS3)"});
+    g_settings.push_back({L"Launcher", L"Theme", L"Color scheme", 0xE790,
+                          L"The menu's colours. Move through the list to preview them.", themes, L"crimson", false});
+}
+
+static bool is_theme_setting(int i) { return wcscmp(g_settings[i].key, L"Theme") == 0; }
+
+static void load_theme()
+{
+    for (int i = 0; i < (int)g_settings.size(); ++i)
+        if (is_theme_setting(i)) g_theme = theme_index(cfg_get(g_settings[i]));
 }
 
 static void open_choice(int si)
@@ -514,7 +571,7 @@ static void build_menu()
         {L"Play", 0xE768, [] {
             return game_installed() ? std::wstring(L"Start Castlevania: Harmony of Despair")
                                     : std::wstring(L"Install the game first");
-        }, play},
+        }, play, true},
         {L"Edition", 0xE946, [] {
             return full_licence() ? std::wstring(L"Full version")
                                   : std::wstring(L"Trial: add your .rap licence under Licences for the full game");
@@ -609,6 +666,73 @@ static DWORD g_t0;
 struct HitBox { D2D1_RECT_F r; int cat, item; };
 static std::vector<HitBox> g_hits;
 
+// ------------------------------------------------------------- game art
+//
+// As on the PS3: the game's icon (ICON0.PNG) stands in for Play's glyph, and
+// while Play is selected its background (PIC1.PNG) fades in over the waves.
+// Both come from the player's installed copy, never from the release:
+// game/base/C00 (the full version's, whose icon has no "Demo") when the full
+// licence is there, else game/base (the trial's). art/cover.png and
+// art/background.png, when present, are used instead.
+
+static IWICImagingFactory* g_wic = nullptr;
+struct Art { std::wstring path; ID2D1Bitmap* bmp = nullptr; bool tried = false; };
+static Art g_cover, g_pic;
+static float g_pic_a = 0;     // the background's fade, 0..1
+static DWORD g_art_checked = 0;
+
+static std::wstring art_path(const wchar_t* own, const wchar_t* name)
+{
+    std::wstring o = g_root + L"\\art\\" + own;
+    if (file_exists(o)) return o;
+    std::wstring full = g_root + L"\\game\\base\\C00\\" + name;
+    if (full_licence() && file_exists(full)) return full;
+    std::wstring base = g_root + L"\\game\\base\\" + name;
+    return file_exists(base) ? base : L"";
+}
+
+static ID2D1Bitmap* load_bitmap(const std::wstring& p)
+{
+    if (!g_wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic))))
+        return nullptr;
+    ID2D1Bitmap* bmp = nullptr;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    if (SUCCEEDED(g_wic->CreateDecoderFromFilename(p.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)) &&
+        SUCCEEDED(g_wic->CreateFormatConverter(&conv)) &&
+        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+        g_rt->CreateBitmapFromWicBitmap(conv, nullptr, &bmp);
+    if (conv) conv->Release();
+    if (frame) frame->Release();
+    if (dec) dec->Release();
+    return bmp;
+}
+
+static void drop_art(Art& a)
+{
+    if (a.bmp) { a.bmp->Release(); a.bmp = nullptr; }
+    a.tried = false;
+}
+
+// Once a second: the install or the licence may have changed what to show.
+static void refresh_art()
+{
+    DWORD now = GetTickCount();
+    if (g_art_checked && now - g_art_checked < 1000) return;
+    g_art_checked = now ? now : 1;
+    std::wstring c = art_path(L"cover.png", L"ICON0.PNG"), b = art_path(L"background.png", L"PIC1.PNG");
+    if (c != g_cover.path) { drop_art(g_cover); g_cover.path = c; }
+    if (b != g_pic.path) { drop_art(g_pic); g_pic.path = b; }
+}
+
+static ID2D1Bitmap* art(Art& a)
+{
+    if (!a.bmp && !a.tried && !a.path.empty() && g_rt) { a.bmp = load_bitmap(a.path); a.tried = true; }
+    return a.bmp;
+}
+
 static IDWriteTextFormat* fmt(const wchar_t* family, float size, DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL)
 {
     IDWriteTextFormat* f = nullptr;
@@ -637,6 +761,20 @@ static void create_formats()
     for (auto* f : {f_desc, f_body, f_mono, f_small}) f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 }
 
+static void make_background()
+{
+    if (g_bg) { g_bg->Release(); g_bg = nullptr; }
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, D2D1::ColorF(T->top.r, T->top.g, T->top.b)},
+        {0.55f, D2D1::ColorF(T->mid.r, T->mid.g, T->mid.b)},
+        {1.0f, D2D1::ColorF(T->bottom.r, T->bottom.g, T->bottom.b)},
+    };
+    ID2D1GradientStopCollection* sc = nullptr;
+    g_rt->CreateGradientStopCollection(stops, 3, &sc);
+    g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 720)), sc, &g_bg);
+    sc->Release();
+}
+
 static void create_target()
 {
     if (g_rt) return;
@@ -645,19 +783,13 @@ static void create_target()
     g_d2d->CreateHwndRenderTarget(D2D1::RenderTargetProperties(),
         D2D1::HwndRenderTargetProperties(g_hwnd, D2D1::SizeU(rc.right, rc.bottom)), &g_rt);
     g_rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), &g_brush);
-    D2D1_GRADIENT_STOP stops[3] = {
-        {0.0f, D2D1::ColorF(0.22f, 0.05f, 0.10f)},
-        {0.55f, D2D1::ColorF(0.10f, 0.03f, 0.07f)},
-        {1.0f, D2D1::ColorF(0.03f, 0.015f, 0.03f)},
-    };
-    ID2D1GradientStopCollection* sc = nullptr;
-    g_rt->CreateGradientStopCollection(stops, 3, &sc);
-    g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 720)), sc, &g_bg);
-    sc->Release();
+    g_theme_drawn = -1;
 }
 
 static void release_target()
 {
+    drop_art(g_cover);   // bitmaps belong to the render target
+    drop_art(g_pic);
     if (g_bg) { g_bg->Release(); g_bg = nullptr; }
     if (g_brush) { g_brush->Release(); g_brush = nullptr; }
     if (g_rt) { g_rt->Release(); g_rt = nullptr; }
@@ -667,6 +799,12 @@ static void color(float r, float g, float b, float a = 1) { g_brush->SetColor(D2
 
 static void text(const std::wstring& s, IDWriteTextFormat* f, float x, float y, float w, float h)
 {
+    if (g_pic_a > 0) {   // over the game's background: a soft shadow keeps it readable
+        D2D1_COLOR_F c = g_brush->GetColor();
+        color(0, 0, 0, std::min(1.0f, c.a * 1.2f) * 0.85f * g_pic_a);
+        g_rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x + 1.5f, y + 1.5f, x + w + 1.5f, y + h + 1.5f), g_brush);
+        g_brush->SetColor(c);
+    }
     g_rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + w, y + h), g_brush);
 }
 
@@ -692,7 +830,7 @@ static void draw_waves(float t)
         s->EndFigure(D2D1_FIGURE_END_CLOSED);
         s->Close();
         s->Release();
-        color(1.0f, 0.72f, 0.80f, 0.045f + 0.02f * k);
+        color(T->tint.r, T->tint.g * 0.9f, T->tint.b * 0.93f, (0.045f + 0.02f * k) * (1 - g_pic_a));
         g_rt->FillGeometry(g, g_brush);
         g->Release();
 
@@ -704,7 +842,7 @@ static void draw_waves(float t)
         s->EndFigure(D2D1_FIGURE_END_OPEN);
         s->Close();
         s->Release();
-        color(1.0f, 0.80f, 0.86f, 0.28f - 0.06f * k);
+        color(T->tint.r, T->tint.g, T->tint.b, (0.28f - 0.06f * k) * (1 - g_pic_a));
         g_rt->DrawGeometry(line, g_brush, 1.4f);
         line->Release();
     }
@@ -759,17 +897,48 @@ static void draw_menu(float t)
                 : rel > -1 ? anchor + rel * (anchor - above)
                            : above + (rel + 1) * step;
         bool sel = (int)i == c.sel;
-        float a = sel ? 1.0f : (rel < 0 ? 0.35f : 0.6f);
+        float a = sel ? 1.0f : (rel < 0 ? 0.35f : 0.6f) + 0.3f * g_pic_a;   // brighter over the game's background
         if (sel) {
+            float top = c.items[i].cover && g_cover.bmp ? y - 18 : y - 10;   // the icon reaches higher
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(item_x - 22, top, item_x + 780, y + 92), 10, 10);
+            if (g_pic_a > 0) {   // over the game's background: a dark glass plate under the row
+                color(T->mid.r, T->mid.g, T->mid.b, 0.75f * g_pic_a);
+                g_rt->FillRoundedRectangle(rr, g_brush);
+                color(T->tint.r, T->tint.g, T->tint.b, 0.30f * g_pic_a);
+                g_rt->DrawRoundedRectangle(rr, g_brush, 1.2f);
+            }
             color(1, 1, 1, 0.07f + 0.03f * sinf(t * 2.2f));
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(item_x - 22, y - 10, item_x + 780, y + 92), 10, 10), g_brush);
+            g_rt->FillRoundedRectangle(rr, g_brush);
+        }
+        float label_x = item_x + 72;
+        ID2D1Bitmap* cov = c.items[i].cover ? art(g_cover) : nullptr;
+        if (cov) {
+            // The game's icon, grown as it comes to the anchor (PS3-like),
+            // centred on the label's line; the label moves right of it. It
+            // sits on its own dark tile, so the logo reads over any background.
+            float grow = std::max(0.0f, 1.0f - fabsf(rel));
+            // Selected, the tile is centred in the row (y-18 .. y+92) with an
+            // 8 px margin above, below and to the left; elsewhere, on the
+            // label's line.
+            float iw = 124 + 32 * grow, ih = iw * 176.0f / 320.0f;
+            float iy = y + 26 + 11 * grow - ih / 2, ix = item_x - 22 + 8 + 6;
+            D2D1_ROUNDED_RECT tile = D2D1::RoundedRect(D2D1::RectF(ix - 6, iy - 4, ix + iw + 6, iy + ih + 4), 8, 8);
+            color(T->mid.r, T->mid.g, T->mid.b, (sel ? 0.60f : 0.40f) + 0.30f * g_pic_a);   // the theme's colour
+            g_rt->FillRoundedRectangle(tile, g_brush);
+            color(T->tint.r, T->tint.g, T->tint.b, sel ? 0.35f : 0.18f);
+            g_rt->DrawRoundedRectangle(tile, g_brush, 1.0f);
+            g_rt->DrawBitmap(cov, D2D1::RectF(ix, iy, ix + iw, iy + ih), sel ? 1.0f : 0.75f,
+                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            label_x = ix + iw + 22;
+        } else {
+            color(1, 1, 1, a);
+            text(std::wstring(1, c.items[i].icon), f_icon_item, item_x - 4, y, 64, 52);
         }
         color(1, 1, 1, a);
-        text(std::wstring(1, c.items[i].icon), f_icon_item, item_x - 4, y, 64, 52);
-        text(c.items[i].label, sel ? f_item_sel : f_item, item_x + 72, y, 700, 52);
+        text(c.items[i].label, sel ? f_item_sel : f_item, label_x, y, item_x + 772 - label_x, 52);
         if (sel) {
-            color(1.0f, 0.86f, 0.90f, 0.85f);
-            text(c.items[i].desc(), f_desc, item_x + 74, y + 48, 690, 40);
+            color(std::min(1.0f, T->tint.r + 0.06f), std::min(1.0f, T->tint.g + 0.06f), std::min(1.0f, T->tint.b + 0.06f), 0.85f);
+            text(c.items[i].desc(), f_desc, label_x + 2, y + 48, item_x + 764 - label_x, 40);
         }
         g_hits.push_back({D2D1::RectF(item_x - 22, y - 10, item_x + 780, y + (sel ? 92 : 52)), g_cat, (int)i});
     }
@@ -780,9 +949,9 @@ static void draw_menu(float t)
 
 static void panel(float x, float y, float w, float h)
 {
-    color(0.07f, 0.025f, 0.045f, 1.0f);   // opaque: the menu must not show through
+    color(T->panel.r, T->panel.g, T->panel.b, 1.0f);   // opaque: the menu must not show through
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 14, 14), g_brush);
-    color(1.0f, 0.78f, 0.85f, 0.35f);
+    color(T->tint.r, T->tint.g, T->tint.b, 0.35f);
     g_rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 14, 14), g_brush, 1.2f);
 }
 
@@ -791,7 +960,7 @@ static void bar(float x, float y, float w, float frac)
     frac = std::clamp(frac, 0.0f, 1.0f);
     color(1, 1, 1, 0.12f);
     g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + 10), 5, 5), g_brush);
-    color(1.0f, 0.78f, 0.86f, 0.95f);
+    color(T->tint.r, T->tint.g, T->tint.b, 0.95f);
     if (frac > 0) g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w * frac, y + 10), 5, 5), g_brush);
 }
 
@@ -858,7 +1027,7 @@ static void draw_dialog(bool with_choice)
     text(g_msg_title, f_h1, x + 40, y + 34, w - 80, 36);
     color(1, 1, 1, 0.88f);
     text(g_msg_text, f_body, x + 40, y + 88, w - 80, 130);
-    color(1.0f, 0.86f, 0.90f, 0.9f);
+    color(std::min(1.0f, T->tint.r + 0.06f), std::min(1.0f, T->tint.g + 0.06f), std::min(1.0f, T->tint.b + 0.06f), 0.9f);
     text(with_choice ? L"Enter / A  Yes        Esc / B  No" : L"Enter / A  OK", f_small, x + 40, y + h - 46, w - 80, 24);
 }
 
@@ -883,7 +1052,7 @@ static void draw_choice()
         color(1, 1, 1, (int)i == g_choice_sel ? 1.0f : 0.7f);
         text(s.values[i].second, f_body, x + 56, ry + 4, w - 80, 28);
         if ((int)i == current) {
-            color(1.0f, 0.80f, 0.86f, 0.95f);
+            color(T->tint.r, T->tint.g, T->tint.b, 0.95f);
             text(std::wstring(1, (wchar_t)0xE73E), f_icon_item, x + 14, ry - 6, 44, 44);
         }
     }
@@ -892,6 +1061,11 @@ static void draw_choice()
 static void render()
 {
     create_target();
+    {   // the colour scheme; while choosing one, the highlighted one is shown
+        int want = g_mode == Mode::Choice && is_theme_setting(g_choice_setting) ? g_choice_sel : g_theme;
+        int idx = resolve_theme(want);
+        if (idx != g_theme_drawn || !g_bg) { T = &kThemes[idx]; make_background(); g_theme_drawn = idx; }
+    }
     float t = (GetTickCount() - g_t0) / 1000.0f;
     g_rt->BeginDraw();
     D2D1_SIZE_F sz = g_rt->GetSize();
@@ -899,9 +1073,23 @@ static void render()
     g_scale = std::min(g_w / 1280.0f, g_h / 720.0f);
     float ox = (g_w - 1280 * g_scale) / 2, oy = (g_h - 720 * g_scale) / 2;
     g_rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    g_rt->Clear(D2D1::ColorF(0.03f, 0.015f, 0.03f));
+    g_rt->Clear(D2D1::ColorF(T->bottom.r, T->bottom.g, T->bottom.b));
     g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_w / 1280.0f, g_h / 720.0f));
     g_rt->FillRectangle(D2D1::RectF(0, 0, 1280, 720), g_bg);
+
+    // The game's background while Play is selected, faded in and out.
+    refresh_art();
+    bool on_play = g_mode != Mode::Installing && g_mode != Mode::Updating && !g_cats.empty() &&
+                   g_cats[g_cat].label == L"Game" && g_cats[g_cat].sel == 0;
+    ID2D1Bitmap* pic = on_play ? art(g_pic) : nullptr;
+    g_pic_a += ((pic ? 1.0f : 0.0f) - g_pic_a) * 0.08f;
+    if (g_pic_a < 0.004f) g_pic_a = 0;
+    if (g_pic_a > 0 && (pic || g_pic.bmp)) {
+        g_rt->DrawBitmap(pic ? pic : g_pic.bmp, D2D1::RectF(0, 0, 1280, 720), g_pic_a,
+                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        color(0, 0, 0, 0.45f * g_pic_a);   // keeps the menu's text readable over it
+        g_rt->FillRectangle(D2D1::RectF(0, 0, 1280, 720), g_brush);
+    }
     draw_waves(t);
     g_rt->SetTransform(D2D1::Matrix3x2F::Scale(g_scale, g_scale) * D2D1::Matrix3x2F::Translation(ox, oy));
 
@@ -949,6 +1137,7 @@ static void on_key(Key k)
         else if (k == K_OK) {
             bool changed = g_choice_sel != setting_index(s);
             cfg_set(s, s.values[g_choice_sel].first);     // the game picks it up within a second
+            if (is_theme_setting(g_choice_setting)) load_theme();
             g_mode = Mode::Menu;
             if (changed && s.next_start && game_window())
                 message(L"Saved", L"This one applies the next time the game starts.");
@@ -1545,6 +1734,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show)
     }
     find_root();
     init_settings();
+    load_theme();
     {   // a launcher left behind by an update (renamed so the new one could be written)
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
