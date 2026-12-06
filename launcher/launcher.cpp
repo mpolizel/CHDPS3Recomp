@@ -22,11 +22,15 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "upnp.h"
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <xinput.h>
 #include <wincodec.h>
 #include <winhttp.h>
@@ -319,6 +323,30 @@ static std::wstring pick_file(HWND owner, const wchar_t* title, const wchar_t* f
     return out;
 }
 
+static std::wstring pick_folder(HWND owner, const wchar_t* title)
+{
+    std::wstring out;
+    IFileOpenDialog* d = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d))))
+        return out;
+    DWORD o = 0;
+    d->GetOptions(&o);
+    d->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    d->SetTitle(title);
+    if (SUCCEEDED(d->Show(owner))) {
+        IShellItem* it = nullptr;
+        if (SUCCEEDED(d->GetResult(&it))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) { out = p; CoTaskMemFree(p); }
+            it->Release();
+        }
+    }
+    d->Release();
+    return out;
+}
+
+static void import_save();
+
 // ------------------------------------------------------------- menu model
 
 struct Item {
@@ -336,13 +364,13 @@ struct Category {
     float pos = 0;     // animated selection
 };
 
-enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating };
+enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating, Info, Host, Text, Busy };
 static Mode g_mode = Mode::Menu;
 static std::vector<Category> g_cats;
 static int g_cat = 0;
 static float g_cat_pos = 0;
 static std::wstring g_msg_title, g_msg_text;
-static std::function<void()> g_confirm_yes;
+static std::function<void()> g_confirm_yes, g_confirm_no;
 static bool g_hidden_for_game = false;
 static bool g_overlay = false;            // opened over the running game (F1 in the game)
 static bool g_started_for_settings = false;   // started by the game with --settings
@@ -442,14 +470,24 @@ static void init_settings()
          L"1280x720", false},
         {L"Audio", L"Volume", L"Volume", 0xE767, L"The game's volume (Windows' mixer shows the same).", volume, L"100", false},
         {L"Display", L"Resolution", L"Resolution", 0xE7F4,
-         L"The picture the game is drawn at: 1920 x 1080 is the game's own, 1280 x 720 is lighter. Applies the next time the game starts.",
-         {{L"1920x1080", L"1920 x 1080 (Full HD)"}, {L"1280x720", L"1280 x 720"}}, L"1920x1080", true},
+         L"The picture the game is shown at. 3840 x 2160 suits 4K screens: each of the game's pixels becomes a sharp "
+         L"2 x 2 block. 1920 x 1080 is the game's own, 1280 x 720 the lightest. Applies the next time the game starts.",
+         {{L"3840x2160", L"3840 x 2160 (4K, sharp)"}, {L"2560x1440", L"2560 x 1440 (QHD)"},
+          {L"1920x1080", L"1920 x 1080 (Full HD)"}, {L"1280x720", L"1280 x 720"}}, L"1920x1080", true},
         {L"Display", L"VSync", L"VSync", 0xE9F5, L"Off can raise the frame rate, with tearing. Applies the next time the game starts.",
          {{L"1", L"On"}, {L"0", L"Off"}}, L"1", true},
         {L"Interface", L"ShowFps", L"Show FPS", 0xEC4A, L"The frame rate, in the window's title.",
          {{L"0", L"Off"}, {L"1", L"On"}}, L"0", false},
         {L"Interface", L"EscQuits", L"Esc closes the game", 0xE711, L"Off keeps a stray Esc from closing the game.",
          {{L"0", L"No"}, {L"1", L"Yes"}}, L"0", false},
+        {L"Controls", L"KeyboardP1", L"Keyboard player", 0xE765,
+         L"Two players on one PC with the keyboard and a controller: make the keyboard player 1 and the "
+         L"controllers players 2 to 4. Applies the next time the game starts.",
+         {{L"0", L"Only without a controller"}, {L"1", L"Always player 1"}}, L"0", true},
+        {L"Controls", L"SwapPlayers", L"Swap players 1 and 2", 0xE8AB,
+         L"Windows decides which controller comes first; if yours is player 2, swap them. "
+         L"Applies the next time the game starts.",
+         {{L"0", L"No"}, {L"1", L"Yes"}}, L"0", true},
     };
     std::vector<std::pair<std::wstring, std::wstring>> themes;
     for (const Theme& t : kThemes) themes.push_back({t.key, t.label});
@@ -482,9 +520,11 @@ static void message(const std::wstring& title, const std::wstring& text)
     g_msg_title = title; g_msg_text = text; g_mode = Mode::Message;
 }
 
-static void confirm(const std::wstring& title, const std::wstring& text, std::function<void()> yes)
+static void confirm(const std::wstring& title, const std::wstring& text, std::function<void()> yes,
+                    std::function<void()> no = nullptr)
 {
-    g_msg_title = title; g_msg_text = text; g_confirm_yes = std::move(yes); g_mode = Mode::Confirm;
+    g_msg_title = title; g_msg_text = text; g_confirm_yes = std::move(yes); g_confirm_no = std::move(no);
+    g_mode = Mode::Confirm;
 }
 
 static void goto_category(const wchar_t* label)
@@ -522,6 +562,8 @@ static void do_install()
     g_mode = Mode::Installing;
 }
 
+static void set_online_env(const std::wstring& server);
+
 static void play()
 {
     if (!game_installed()) {
@@ -531,6 +573,7 @@ static void play()
         return;
     }
     std::wstring why;
+    set_online_env(L"");   // Play is offline
     if (!start_game(why)) { message(L"Play", why); return; }
     g_hidden_for_game = true;
     ShowWindow(g_hwnd, SW_HIDE);
@@ -564,6 +607,641 @@ static void open_path(const std::wstring& p)
     ShellExecuteW(g_hwnd, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// ------------------------------------------------------------- online
+//
+// Online play, PSN-style, with psnr (online\psnr.exe, github.com/sp00nznet/psnr)
+// standing in for PSN's matchmaking. One player hosts: Host a game runs psnr
+// on their PC and starts the game against it. The others Join a friend with
+// the host's address. Once a team forms, the game's traffic goes between the
+// PCs directly (or through psnr's relay). The game reads PS3_NET_ONLINE,
+// PSNR_SERVER and PS3_NP_ONLINE_ID (ext/ps3recomp/libs/network/np_psnr.c).
+//
+// The host's router must let in TCP+UDP 36100 (psnr) and UDP 3658 (the game).
+// The Host panel shows the addresses to give out and the Windows Firewall
+// state, and can add the firewall rules (one administrator prompt). The
+// internet address comes from api.ipify.org, asked only when hosting.
+
+static const int kPsnrPort = 36100, kP2pPort = 3658;
+static const wchar_t kFwServer[] = L"CHD Recomp - online server";
+static const wchar_t kFwGame[] = L"CHD Recomp - game online";
+
+static std::string http_get(const std::wstring& host, const std::wstring& path, std::wstring& err,
+                            const std::wstring& to_file, bool progress);
+static bool run_hidden(const std::wstring& cmd, DWORD wait_ms);
+
+static std::wstring online_get(const wchar_t* key)
+{
+    wchar_t buf[256] = {};
+    GetPrivateProfileStringW(L"Online", key, L"", buf, 256, g_ini.c_str());
+    return buf;
+}
+
+static void online_set(const wchar_t* key, const std::wstring& v)
+{
+    WritePrivateProfileStringW(L"Online", key, v.c_str(), g_ini.c_str());
+}
+
+static std::wstring psnr_exe()
+{
+    std::wstring p = g_root + L"\\online\\psnr.exe";            // the release
+    if (!file_exists(p)) p = g_root + L"\\build-psnr\\psnr.exe";  // a development build
+    return p;
+}
+
+static std::wstring trim(const std::wstring& s)
+{
+    size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+    return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1);
+}
+
+static std::string narrow(const std::wstring& w)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static bool valid_ipv4(const std::string& s)
+{
+    in_addr a;
+    return !s.empty() && s.size() < 16 && inet_pton(AF_INET, s.c_str(), &a) == 1;
+}
+
+// Can a TCP connection reach host:port within ms? (The game tries its server
+// once per start, so the launcher checks first and says what's wrong.)
+static bool tcp_reachable(const std::string& host, int port, int ms)
+{
+    addrinfo hints{}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) return false;
+    bool ok = false;
+    for (addrinfo* a = res; a && !ok; a = a->ai_next) {
+        SOCKET s = socket(a->ai_family, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) continue;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        connect(s, a->ai_addr, (int)a->ai_addrlen);
+        fd_set w, e;
+        FD_ZERO(&w); FD_ZERO(&e); FD_SET(s, &w); FD_SET(s, &e);
+        timeval tv{ms / 1000, (ms % 1000) * 1000};
+        if (select(0, nullptr, &w, &e, &tv) > 0 && FD_ISSET(s, &w)) ok = true;
+        closesocket(s);
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+// This PC's address on its network: the one a route to the internet leaves
+// from. (A UDP "connect" sends nothing.)
+static std::wstring lan_ip()
+{
+    std::wstring out;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) return out;
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(53);
+    inet_pton(AF_INET, "8.8.8.8", &to.sin_addr);
+    sockaddr_in me{};
+    int n = sizeof me;
+    if (connect(s, (sockaddr*)&to, sizeof to) == 0 && getsockname(s, (sockaddr*)&me, &n) == 0) {
+        char b[32] = {};
+        inet_ntop(AF_INET, &me.sin_addr, b, sizeof b);
+        out = widen(b);
+    }
+    closesocket(s);
+    return out;
+}
+
+static void set_clipboard(const std::wstring& s)
+{
+    if (!OpenClipboard(g_hwnd)) return;
+    EmptyClipboard();
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t))) {
+        memcpy(GlobalLock(h), s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(h);
+        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
+    CloseClipboard();
+}
+
+static std::wstring get_clipboard()
+{
+    std::wstring out;
+    if (!OpenClipboard(g_hwnd)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* p = (const wchar_t*)GlobalLock(h)) { out = p; GlobalUnlock(h); }
+    }
+    CloseClipboard();
+    return out;
+}
+
+struct OnlineState {
+    std::mutex m;
+    int pub = 0;              // internet address: 0 not asked, 1 asking, 2 known, 3 couldn't
+    std::wstring public_ip, lan;
+    int server = 0;           // psnr: 0 off, 1 starting, 2 running, 3 failed
+    std::wstring server_err;
+    int fw = -1;              // firewall rules: -1 checking, 0 missing, 1 there
+    bool fw_busy = false;
+    int upnp = 0;             // router ports: 0 not tried, 1 asking, 2 opened, 3 no UPnP router, 4 refused
+    std::wstring upnp_ext;    // the router's own internet address, from UPnP
+    std::wstring upnp_err;
+    std::wstring note;        // a line under the panel ("Copied", "Windows said no")
+    DWORD note_at = 0;
+};
+static OnlineState g_on;
+static HANDLE g_psnr = nullptr;       // the server's process
+static HANDLE g_psnr_job = nullptr;   // kill-on-close: no server outlives the launcher
+
+static void online_note(const std::wstring& s)
+{
+    std::lock_guard<std::mutex> lk(g_on.m);
+    g_on.note = s;
+    g_on.note_at = GetTickCount();
+}
+
+static bool psnr_running() { return g_psnr && WaitForSingleObject(g_psnr, 0) == WAIT_TIMEOUT; }
+
+static bool fw_rules_exist();
+static void run_busy(const std::wstring& title, const std::wstring& text, std::function<std::function<void()>()> work);
+
+static void fw_check()
+{
+    { std::lock_guard<std::mutex> lk(g_on.m); if (g_on.fw_busy) return; g_on.fw_busy = true; }
+    std::thread([] {
+        bool ok = fw_rules_exist();
+        std::lock_guard<std::mutex> lk(g_on.m);
+        g_on.fw = ok ? 1 : 0;
+        g_on.fw_busy = false;
+    }).detach();
+}
+
+// Allow the server and the game in, for every network type. Rules Windows
+// made for them first go: one left by choosing Cancel at Windows' own prompt
+// blocks them, and a block wins over an allow.
+static bool fw_rules_exist()
+{
+    // netsh exits 0 when a rule by that name exists, 1 when none does.
+    return run_hidden(L"netsh advfirewall firewall show rule name=\"" + std::wstring(kFwServer) + L"\"", 8000) &&
+           run_hidden(L"netsh advfirewall firewall show rule name=\"" + std::wstring(kFwGame) + L"\"", 8000);
+}
+
+// Blocks until Windows' administrator prompt is answered and the rules are
+// written (or not); false when nothing changed.
+static bool fw_allow_wait()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_on.m);
+        if (g_on.fw_busy) return false;
+        g_on.fw_busy = true;
+        g_on.fw = -1;
+    }
+    std::wstring psnr = psnr_exe(), game = game_exe();
+    std::wstring script = g_root + L"\\out\\allow_online.cmd";
+    CreateDirectoryW((g_root + L"\\out").c_str(), nullptr);
+    std::wstring body = L"@echo off\r\nchcp 65001 >nul\r\n";
+    for (const std::wstring* p : {&psnr, &game})
+        body += L"netsh advfirewall firewall delete rule name=all program=\"" + *p + L"\" >nul\r\n";
+    body += L"netsh advfirewall firewall add rule name=\"" + std::wstring(kFwServer) +
+            L"\" dir=in action=allow program=\"" + psnr + L"\" enable=yes profile=any >nul\r\n";
+    body += L"netsh advfirewall firewall add rule name=\"" + std::wstring(kFwGame) +
+            L"\" dir=in action=allow program=\"" + game + L"\" enable=yes profile=any >nul\r\n";
+    std::string utf8 = narrow(body);
+    if (FILE* f = _wfopen(script.c_str(), L"wb")) { fwrite(utf8.data(), 1, utf8.size(), f); fclose(f); }
+    std::wstring params = L"/c \"" + script + L"\"";
+    SHELLEXECUTEINFOW sei{sizeof sei};
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";               // the administrator prompt
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = params.c_str();
+    sei.nShow = SW_HIDE;
+    bool asked = ShellExecuteExW(&sei) != FALSE;
+    if (asked && sei.hProcess) { WaitForSingleObject(sei.hProcess, 30000); CloseHandle(sei.hProcess); }
+    DeleteFileW(script.c_str());
+    bool ok = fw_rules_exist();
+    std::lock_guard<std::mutex> lk(g_on.m);
+    g_on.fw = ok ? 1 : 0;
+    g_on.fw_busy = false;
+    if (!asked) { g_on.note = L"Windows didn't allow the change, so nothing was changed."; g_on.note_at = GetTickCount(); }
+    return asked && ok;
+}
+
+static void fw_allow()
+{
+    std::thread([] { fw_allow_wait(); }).detach();
+}
+
+// Before something starts listening on the network (the server, the game):
+// if the firewall rules are missing, offer to add them first, so Windows'
+// own "allow this app?" question doesn't come up over the game.
+static void firewall_first(const std::wstring& who, std::function<void()> then)
+{
+    int fw;
+    { std::lock_guard<std::mutex> lk(g_on.m); fw = g_on.fw; }
+    if (fw != 0) { then(); return; }
+    confirm(L"Allow online play in Windows Firewall?",
+            who + L" Windows asks for administrator permission once. If you choose No, Windows asks by itself "
+            L"instead: tick Private and Public networks and choose Allow.",
+            [then] {
+                run_busy(L"Windows Firewall", L"Waiting for Windows' administrator permission...", [then] {
+                    fw_allow_wait();
+                    return then;
+                });
+            },
+            then);
+}
+
+// Host: find the internet address (psnr gives it to remote players for the
+// host, who plays on this PC over loopback), then start psnr.
+static void upnp_open();
+
+static void start_hosting()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_on.m);
+        if (g_on.server == 1) return;
+        if (psnr_running()) { g_on.server = 2; return; }
+        g_on.server = 1;
+        g_on.server_err.clear();
+        g_on.lan = lan_ip();
+    }
+    std::thread([] {
+        std::wstring ip;
+        {
+            std::lock_guard<std::mutex> lk(g_on.m);
+            if (g_on.pub == 2) ip = g_on.public_ip;
+            else g_on.pub = 1;
+        }
+        if (ip.empty()) {
+            for (const wchar_t* host : {L"api.ipify.org", L"checkip.amazonaws.com"}) {
+                std::wstring err;
+                std::string body = http_get(host, L"/", err, L"", false);
+                while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' ')) body.pop_back();
+                if (err.empty() && valid_ipv4(body)) { ip = widen(body); break; }
+            }
+            std::lock_guard<std::mutex> lk(g_on.m);
+            g_on.pub = ip.empty() ? 3 : 2;
+            g_on.public_ip = ip;
+        }
+
+        std::wstring fail;
+        if (tcp_reachable("127.0.0.1", kPsnrPort, 300)) {
+            // Something already answers on the port: a server left running.
+        } else if (!file_exists(psnr_exe())) {
+            fail = L"online\\psnr.exe is missing. Download the release again.";
+        } else {
+            std::wstring cmd = quote(psnr_exe()) + L" -addr :" + std::to_wstring(kPsnrPort) +
+                               L" -http 127.0.0.1:36101 -relay";
+            if (!ip.empty()) cmd += L" -public-ip " + ip;
+            CreateDirectoryW((g_root + L"\\out").c_str(), nullptr);
+            SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+            HANDLE log = CreateFileW((g_root + L"\\out\\psnr.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            STARTUPINFOW si{};
+            si.cb = sizeof si;
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = si.hStdError = log;
+            PROCESS_INFORMATION pi{};
+            std::vector<wchar_t> cl(cmd.begin(), cmd.end());
+            cl.push_back(0);
+            if (!CreateProcessW(nullptr, cl.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                                g_root.c_str(), &si, &pi)) {
+                fail = L"Windows could not start online\\psnr.exe.";
+            } else {
+                CloseHandle(pi.hThread);
+                if (!g_psnr_job) {
+                    g_psnr_job = CreateJobObjectW(nullptr, nullptr);
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+                    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    SetInformationJobObject(g_psnr_job, JobObjectExtendedLimitInformation, &li, sizeof li);
+                }
+                AssignProcessToJobObject(g_psnr_job, pi.hProcess);
+                g_psnr = pi.hProcess;
+                bool up = false;
+                for (int i = 0; i < 20 && !up; ++i) {
+                    if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+                    up = tcp_reachable("127.0.0.1", kPsnrPort, 250);
+                    if (!up) Sleep(150);
+                }
+                if (!up) fail = L"The server stopped at once: is port 36100 used by another program? See Logs (psnr.log).";
+            }
+            if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_on.m);
+            g_on.server = fail.empty() ? 2 : 3;
+            g_on.server_err = fail;
+        }
+        if (fail.empty()) upnp_open();
+    }).detach();
+}
+
+// The ports the host's router forwards, opened by UPnP while hosting.
+static const struct { int port; const char* proto; const char* desc; } kForward[] = {
+    {kPsnrPort, "TCP", "CHD Recomp online server"},
+    {kPsnrPort, "UDP", "CHD Recomp online server"},
+    {kP2pPort, "UDP", "CHD Recomp game"},
+};
+static upnp::Gateway g_gw;
+static bool g_upnp_mapped = false;   // only touched by the hosting thread and stop_hosting
+
+static bool private_ip(const std::string& ip)
+{
+    unsigned a = 0, b = 0;
+    if (sscanf(ip.c_str(), "%u.%u", &a, &b) != 2) return false;
+    return a == 10 || (a == 192 && b == 168) || (a == 172 && (b & 0xF0) == 16) || (a == 100 && (b & 0xC0) == 64);
+}
+
+// Ask the router (UPnP) to forward the ports to this PC. Runs on the hosting thread.
+static void upnp_open()
+{
+    std::string lan;
+    { std::lock_guard<std::mutex> lk(g_on.m); g_on.upnp = 1; g_on.upnp_err.clear(); lan = narrow(g_on.lan); }
+    upnp::Gateway gw;
+    int state = 3;
+    std::wstring err, ext;
+    if (upnp::find_gateway(lan, gw)) {
+        state = 2;
+        for (const auto& f : kForward) {
+            int r = upnp::add(gw, f.port, f.proto, f.desc);
+            if (r == 0) continue;
+            state = 4;
+            err = r == 718 ? L"the router says port " + std::to_wstring(f.port) + L" already goes to another PC"
+                : r == -1 ? L"the router didn't answer" : L"the router refused (error " + std::to_wstring(r) + L")";
+            break;
+        }
+        if (state == 2) {
+            g_gw = gw;
+            g_upnp_mapped = true;
+            ext = widen(upnp::external_ip(gw));
+        } else {
+            for (const auto& f : kForward) upnp::remove(gw, f.port, f.proto);
+        }
+    }
+    {   // out\online.log, for support: what the router said
+        std::wstring line = state == 2 ? L"UPnP: router " + widen(gw.control) + L" opened the ports for " +
+                                             widen(gw.local_ip) + L", its internet address " + ext
+                          : state == 3 ? L"UPnP: no router answered (UPnP off or missing)"
+                                       : L"UPnP: " + err;
+        if (FILE* f = _wfopen((g_root + L"\\out\\online.log").c_str(), L"ab")) {
+            std::string u = narrow(line) + "\r\n";
+            fwrite(u.data(), 1, u.size(), f);
+            fclose(f);
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_on.m);
+    g_on.upnp = state;
+    g_on.upnp_err = err;
+    g_on.upnp_ext = ext;
+}
+
+static void upnp_close()
+{
+    if (!g_upnp_mapped) return;
+    for (const auto& f : kForward) upnp::remove(g_gw, f.port, f.proto);
+    g_upnp_mapped = false;
+    std::lock_guard<std::mutex> lk(g_on.m);
+    g_on.upnp = 0;
+}
+
+static void stop_hosting()
+{
+    upnp_close();
+    if (g_psnr) {
+        TerminateProcess(g_psnr, 0);
+        WaitForSingleObject(g_psnr, 3000);
+        CloseHandle(g_psnr);
+        g_psnr = nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_on.m);
+    g_on.server = 0;
+}
+
+// The game, online or not. Its environment is the launcher's, so the online
+// variables are set (or cleared) just before it starts.
+static void set_online_env(const std::wstring& server)
+{
+    std::wstring name = online_get(L"Name");
+    SetEnvironmentVariableW(L"PS3_NET_ONLINE", server.empty() ? nullptr : L"1");
+    SetEnvironmentVariableW(L"PSNR_SERVER", server.empty() ? nullptr : server.c_str());
+    SetEnvironmentVariableW(L"PS3_NP_ONLINE_ID", server.empty() || name.empty() ? nullptr : name.c_str());
+}
+
+static void play_online(const std::wstring& server)
+{
+    if (!game_installed()) {
+        message(L"Not installed yet", L"Install the game first: choose your package under Installation, then Install.");
+        return;
+    }
+    set_online_env(server);
+    std::wstring why;
+    bool ok = start_game(why);
+    set_online_env(L"");
+    if (!ok) { message(L"Play online", why); return; }
+    g_hidden_for_game = true;
+    ShowWindow(g_hwnd, SW_HIDE);
+}
+
+// "How online play works": pages, Left/Right to turn.
+static std::vector<std::pair<std::wstring, std::wstring>> g_info;
+static int g_info_page = 0;
+
+static void show_online_help()
+{
+    g_info = {
+        {L"Online play: how it works",
+         L"One player hosts: their PC runs a small server (included with the launcher) that puts players "
+         L"together, as PSN did. Everyone else joins with the host's address. Once a team forms, the game "
+         L"talks directly between the PCs.\n\n"
+         L"•  Up to 6 players, in the game's Online Play.\n"
+         L"•  Everyone needs the same version of this launcher.\n"
+         L"•  Every player needs a different online name (Online > Your online name).\n"
+         L"•  Your saves and progress are your own, as on the PS3."},
+        {L"Hosting",
+         L"1.  Online > Host a game. The server starts and the panel shows your address.\n"
+         L"2.  Send that address to your friends (copy it with X / C).\n"
+         L"3.  Choose Play as host (Enter / A).\n"
+         L"4.  In the game: Online Play > Co-op, Create a Team, pick the chapter, then Create Team.\n"
+         L"5.  Your friends use Quick Match and land in your team. Invitations don't work yet.\n"
+         L"6.  When everyone is in: Finalize Team, everyone chooses Ready, and you Start the Game.\n\n"
+         L"The server keeps running while the launcher is open; Online > Stop hosting ends it."},
+        {L"Your router (only the host)",
+         L"Friends over the internet need the host's router to let them in. The launcher asks the router to "
+         L"do it by itself (UPnP), and the Host panel says whether it worked. If it didn't, open the router's "
+         L"page (often 192.168.0.1 or 192.168.1.1), find Port forwarding, Virtual server or NAT, and forward "
+         L"these to the host PC's network address (the Host panel shows it), or turn UPnP on there:\n\n"
+         L"•  TCP and UDP 36100   (the server)\n"
+         L"•  UDP 3658   (the game)\n\n"
+         L"Players who join don't change anything in their routers. Players in the same house use the host's "
+         L"network address instead and need no forwarding.\n"
+         L"If forwarding doesn't help, your provider may share one internet address between customers "
+         L"(CGNAT): then use a VPN such as Tailscale, ZeroTier or Radmin VPN, and give friends the VPN address."},
+        {L"Windows Firewall",
+         L"Windows blocks programs that wait for connections until you allow them.\n\n"
+         L"•  Easiest: Online > Windows Firewall (or Y / F on the Host panel). Windows asks for administrator "
+         L"permission once, and the server and the game are allowed on every network. It also removes a block "
+         L"left by choosing Cancel at Windows' own question before.\n"
+         L"•  Or, when Windows asks on its own the first time, tick both Private and Public networks and choose "
+         L"Allow.\n\n"
+         L"The host needs it for the server and the game; players who join need it for the game."},
+        {L"Joining a friend",
+         L"1.  Online > Join a friend.\n"
+         L"2.  Type the host's IP address, or paste it (Ctrl+V, or X on a controller), for example "
+         L"203.0.113.7. Only the IP: the launcher adds the rest.\n"
+         L"3.  The launcher checks that the host's server answers, then starts the game.\n"
+         L"4.  In the game: Online Play > Co-op > Quick Match.\n\n"
+         L"If the server doesn't answer: check the address, and that the host's server is running, their router "
+         L"forwards the ports (page 3), and their Windows Firewall allows the server."},
+    };
+    g_info_page = 0;
+    g_mode = Mode::Info;
+}
+
+static void open_host()
+{
+    if (!game_installed()) {
+        message(L"Not installed yet", L"Install the game first: choose your package under Installation, then Install.");
+        return;
+    }
+    if (psnr_running()) { g_mode = Mode::Host; return; }
+    firewall_first(L"The server and the game have to be reachable from the network.", [] {
+        start_hosting();
+        fw_check();
+        g_mode = Mode::Host;
+    });
+}
+
+static void host_play()
+{
+    int st;
+    { std::lock_guard<std::mutex> lk(g_on.m); st = g_on.server; }
+    if (st != 2) { online_note(st == 3 ? L"The server isn't running: see the line at the top." : L"The server is still starting..."); return; }
+    g_mode = Mode::Menu;
+    play_online(L"127.0.0.1:" + std::to_wstring(kPsnrPort));
+}
+
+static void host_copy()
+{
+    std::wstring ip;
+    {
+        std::lock_guard<std::mutex> lk(g_on.m);
+        ip = g_on.pub == 2 ? g_on.public_ip : g_on.lan;
+    }
+    if (ip.empty()) { online_note(L"There's no address to copy yet."); return; }
+    set_clipboard(ip);
+    online_note(L"Copied " + ip + L": paste it to your friends.");
+}
+
+// A line of text typed, or pasted. With a controller only pasting works,
+// so X pastes.
+struct TextEntry {
+    std::wstring title, help, value, allowed;   // allowed: the characters it takes
+    size_t max = 64;
+    std::function<void(const std::wstring&)> ok;
+};
+static TextEntry g_te;
+
+static void text_entry(const std::wstring& title, const std::wstring& help, const std::wstring& value,
+                       const std::wstring& allowed, size_t max, std::function<void(const std::wstring&)> ok)
+{
+    g_te = {title, help, value, allowed, max, std::move(ok)};
+    g_mode = Mode::Text;
+}
+
+static void text_type(const std::wstring& s)
+{
+    for (wchar_t ch : s)
+        if (g_te.value.size() < g_te.max && ch >= 32 && g_te.allowed.find(ch) != std::wstring::npos)
+            g_te.value += ch;
+}
+
+// Waiting on a background check, with a line saying what for.
+static std::mutex g_busy_m;
+static std::function<void()> g_busy_then;
+static std::atomic<bool> g_busy_done{false};
+
+static void run_busy(const std::wstring& title, const std::wstring& text, std::function<std::function<void()>()> work)
+{
+    g_msg_title = title;
+    g_msg_text = text;
+    g_busy_done = false;
+    g_mode = Mode::Busy;
+    std::thread([work] {
+        std::function<void()> then = work();
+        { std::lock_guard<std::mutex> lk(g_busy_m); g_busy_then = then; }
+        g_busy_done = true;
+    }).detach();
+}
+
+static void poll_busy()
+{
+    if (g_mode != Mode::Busy || !g_busy_done) return;
+    std::function<void()> then;
+    { std::lock_guard<std::mutex> lk(g_busy_m); then = std::move(g_busy_then); }
+    g_mode = Mode::Menu;
+    if (then) then();
+}
+
+static const wchar_t kAddrChars[] = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:";
+static const wchar_t kNameChars[] = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+
+static void join()
+{
+    if (!game_installed()) {
+        message(L"Not installed yet", L"Install the game first: choose your package under Installation, then Install.");
+        return;
+    }
+    text_entry(L"Join a friend",
+               L"The host's IP address, as their Host panel shows it, for example 203.0.113.7.",
+               online_get(L"Server"), kAddrChars, 80, [](const std::wstring& v) {
+        std::wstring a = trim(v);
+        if (a.empty()) return;
+        std::wstring host = a;
+        int port = kPsnrPort;
+        size_t colon = a.rfind(L':');
+        if (colon != std::wstring::npos) {
+            host = a.substr(0, colon);
+            port = _wtoi(a.c_str() + colon + 1);
+            if (port <= 0 || port > 65535 || host.empty()) {
+                message(L"Join a friend", L"That address isn't right: type only the host's IP address, such as 203.0.113.7.");
+                return;
+            }
+        }
+        online_set(L"Server", a);
+        run_busy(L"Join a friend", L"Checking that the server at " + a + L" answers...", [a, host, port] {
+            bool ok = tcp_reachable(narrow(host), port, 5000);
+            return std::function<void()>([a, ok] {
+                if (ok) {
+                    firewall_first(L"The game has to be reachable by the other players.", [a] { play_online(a); });
+                    return;
+                }
+                message(L"The server doesn't answer",
+                        L"Nothing answered at " + a + L". Check the address, and ask the host to check that "
+                        L"Host a game is open, their router forwards the ports to their PC, and the "
+                        L"Windows Firewall allows the server. (Online > How online play works)");
+            });
+        });
+    });
+}
+
+static void edit_name()
+{
+    text_entry(L"Your online name",
+               L"3 to 16 letters, digits, - or _, starting with a letter. Every player in a game needs a different "
+               L"one. Leave it empty to use your Windows user name.",
+               online_get(L"Name"), kNameChars, 16, [](const std::wstring& v) {
+        std::wstring n = trim(v);
+        if (!n.empty() && (n.size() < 3 || !iswalpha(n[0]))) {
+            message(L"Your online name", L"That name won't work: it needs 3 to 16 characters and must start with a letter.");
+            return;
+        }
+        online_set(L"Name", n);
+    });
+}
+
 static void build_menu()
 {
     g_cats.clear();
@@ -576,6 +1254,48 @@ static void build_menu()
             return full_licence() ? std::wstring(L"Full version")
                                   : std::wstring(L"Trial: add your .rap licence under Licences for the full game");
         }, [] { goto_category(L"Licences"); }},
+        {L"Import a save", 0xE8B5, [] {
+            return std::wstring(L"Continue from RPCS3: pick its folder or the save's folder");
+        }, import_save},
+    }});
+    g_cats.push_back({L"Online", 0xE774, {
+        {L"How online play works", 0xE897, [] {
+            return std::wstring(L"Hosting, joining, your router and Windows Firewall, step by step");
+        }, show_online_help},
+        {L"Host a game", 0xE968, [] {
+            std::lock_guard<std::mutex> lk(g_on.m);
+            if (g_on.server == 2 && g_on.pub == 2)
+                return L"Hosting: friends join at " + g_on.public_ip + L". Open the panel to play";
+            return std::wstring(L"Runs the server on this PC and shows the address to give your friends");
+        }, open_host},
+        {L"Join a friend", 0xE8FA, [] {
+            std::wstring s = online_get(L"Server");
+            return s.empty() ? std::wstring(L"Play in a friend's game: you need the address their Host panel shows")
+                             : L"Play in a friend's game. Last address: " + s;
+        }, join},
+        {L"Your online name", 0xE77B, [] {
+            std::wstring n = online_get(L"Name");
+            return n.empty() ? std::wstring(L"Not set: the game uses your Windows user name. Each player needs a different one")
+                             : n + L"   ·   Each player in a game needs a different name";
+        }, edit_name},
+        {L"Windows Firewall", 0xEA18, [] {
+            std::lock_guard<std::mutex> lk(g_on.m);
+            if (g_on.fw == 1) return std::wstring(L"Allowed: the server and the game can be reached");
+            if (g_on.fw == 0) return std::wstring(L"Not allowed yet: choose to allow the server and the game (asks for administrator permission)");
+            return std::wstring(L"Checking...");
+        }, [] {
+            confirm(L"Allow in Windows Firewall?",
+                    L"Windows will ask for administrator permission, then the online server and the game are "
+                    L"allowed on every network. Rules Windows made for them before, including a block, are replaced.",
+                    fw_allow);
+        }},
+        {L"Stop hosting", 0xE71A, [] {
+            return psnr_running() ? std::wstring(L"Stops the server on this PC: players still in your game are disconnected")
+                                  : std::wstring(L"The server isn't running");
+        }, [] {
+            if (!psnr_running()) { message(L"Stop hosting", L"The server isn't running."); return; }
+            confirm(L"Stop hosting?", L"Players in your game are disconnected.", stop_hosting);
+        }},
     }});
     g_cats.push_back({L"Licences", 0xE8D7, {
         {L"Add DLC", 0xE7B8, [] {
@@ -626,7 +1346,8 @@ static void build_menu()
             message(L"Controls",
                     L"Keyboard: arrows move, Z = Cross, X = Circle, A = Square, S = Triangle, Q/W = L1/R1, "
                     L"1/2 = L2/R2, Enter = Start, Tab = Select, 4 = camera zoom.\n"
-                    L"An Xbox controller works as the PS3 pad.\n"
+                    L"An Xbox controller works as the PS3 pad; each controller is one player (Local Play). "
+                    L"For the keyboard and a controller together, set Keyboard player to Always player 1.\n"
                     L"In the game: F1 settings, F11 or Alt+Enter fullscreen.");
         }});
         g_cats.insert(g_cats.begin() + 1, set);
@@ -650,6 +1371,7 @@ static void build_menu()
         {L"Quit", 0xE7E8, [] { return std::wstring(L"Close the launcher"); }, [] { PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }},
     }});
     if (!game_installed()) goto_category(L"Installation");
+    fw_check();
 }
 
 // ------------------------------------------------------------- rendering
@@ -1058,6 +1780,151 @@ static void draw_choice()
     }
 }
 
+static void dim(float a)
+{
+    color(0, 0, 0, a);
+    g_rt->FillRectangle(D2D1::RectF(-2000, -2000, 4000, 4000), g_brush);
+}
+
+static void accent(float a) { color(std::min(1.0f, T->tint.r + 0.06f), std::min(1.0f, T->tint.g + 0.06f), std::min(1.0f, T->tint.b + 0.06f), a); }
+
+static void draw_info()
+{
+    float x = 150, y = 70, w = 980, h = 580;
+    dim(0.55f);
+    panel(x, y, w, h);
+    const auto& pg = g_info[g_info_page];
+    color(1, 1, 1);
+    text(pg.first, f_h1, x + 44, y + 36, w - 88, 36);
+    color(1, 1, 1, 0.9f);
+    text(pg.second, f_body, x + 44, y + 96, w - 88, h - 170);
+    accent(0.9f);
+    wchar_t foot[128];
+    swprintf(foot, 128, L"Page %d of %d      ← →  Turn the page      Enter / A  Next      Esc / B  Close",
+             g_info_page + 1, (int)g_info.size());
+    text(foot, f_small, x + 44, y + h - 48, w - 88, 24);
+}
+
+static void draw_host()
+{
+    std::lock_guard<std::mutex> lk(g_on.m);
+    float x = 150, y = 56, w = 980, h = 608;
+    dim(0.55f);
+    panel(x, y, w, h);
+    float lx = x + 44, lw = w - 88, cy = y + 34;
+    color(1, 1, 1);
+    text(L"Host a game", f_h1, lx, cy, lw, 36);
+    cy += 46;
+    std::wstring st = g_on.server == 2 ? L"●  The server is running on this PC."
+                    : g_on.server == 3 ? L"●  The server didn't start. " + g_on.server_err
+                                       : L"●  Starting the server...";
+    if (g_on.server == 2) accent(0.95f); else if (g_on.server == 3) color(1.0f, 0.55f, 0.5f); else color(1, 1, 1, 0.7f);
+    text(st, f_body, lx, cy, lw, 46);
+    cy += 44;
+
+    color(1, 1, 1, 0.6f);
+    text(L"YOUR IP FOR FRIENDS ON THE INTERNET", f_small, lx, cy, lw, 22);
+    cy += 22;
+    color(1, 1, 1);
+    std::wstring addr = g_on.pub == 2 ? g_on.public_ip
+                      : g_on.pub == 3 ? L"Couldn't find it out (is the internet connected?)"
+                                      : L"Finding it out...";
+    text(addr, g_on.pub == 2 ? f_h1 : f_body, lx, cy, lw, 38);
+    cy += 42;
+    color(1, 1, 1, 0.75f);
+    text(L"Players in the same house use " + (g_on.lan.empty() ? std::wstring(L"this PC's network address") : g_on.lan) +
+         L" instead. Friends type only the IP; the launcher adds the rest.",
+         f_small, lx, cy, lw, 40);
+    cy += 50;
+
+    color(1, 1, 1, 0.6f);
+    text(L"YOUR ROUTER", f_small, lx, cy, lw, 22);
+    cy += 22;
+    std::wstring manual = L"forward TCP and UDP 36100 and UDP 3658 to this PC (" +
+        (g_on.lan.empty() ? std::wstring(L"its network address") : g_on.lan) +
+        L") in your router's Port forwarding / Virtual server page. Not needed on the same network.";
+    bool cgnat = g_on.upnp == 2 && !g_on.upnp_ext.empty() &&
+                 (private_ip(narrow(g_on.upnp_ext)) || (g_on.pub == 2 && g_on.upnp_ext != g_on.public_ip));
+    std::wstring router;
+    if (g_on.upnp == 2 && cgnat) {
+        color(1.0f, 0.75f, 0.45f);
+        router = L"The router opened the ports, but its internet address (" + g_on.upnp_ext + L") isn't yours: your "
+                 L"provider shares one address between customers (CGNAT), so friends over the internet can't reach "
+                 L"you. Use a VPN such as Tailscale, ZeroTier or Radmin VPN (Online > How online play works).";
+    } else if (g_on.upnp == 2) {
+        accent(0.95f);
+        router = L"Opened automatically (UPnP): your router forwards the ports to this PC while you host.";
+    } else if (g_on.upnp == 1 || (g_on.upnp == 0 && g_on.server < 2)) {
+        color(1, 1, 1, 0.7f);
+        router = L"Asking your router to open the ports (UPnP)...";
+    } else if (g_on.upnp == 4) {
+        color(1, 1, 1, 0.9f);
+        router = L"Your router didn't open the ports: " + g_on.upnp_err + L". For friends over the internet, " + manual;
+    } else {
+        color(1, 1, 1, 0.9f);
+        router = L"Your router doesn't open ports by itself (UPnP is off or missing). For friends over the internet, " + manual;
+    }
+    text(router, f_body, lx, cy, lw, 52);
+    cy += 62;
+
+    color(1, 1, 1, 0.6f);
+    text(L"WINDOWS FIREWALL", f_small, lx, cy, lw, 22);
+    cy += 22;
+    std::wstring fw = g_on.fw == 1 ? L"Allowed: the server and the game can be reached."
+                    : g_on.fw == 0 ? L"Not allowed yet. Press Y / F to allow the server and the game (Windows asks for "
+                                     L"administrator permission), or choose Allow when Windows asks, with Private and Public ticked."
+                                   : L"Checking...";
+    if (g_on.fw == 1) accent(0.95f); else color(1, 1, 1, 0.9f);
+    text(fw, f_body, lx, cy, lw, 52);
+    cy += 62;
+
+    if (!g_on.note.empty() && GetTickCount() - g_on.note_at < 6000) {
+        color(1, 1, 1, 0.85f);
+        text(g_on.note, f_body, lx, cy, lw, 26);
+    }
+    accent(0.9f);
+    text(L"Enter / A  Play as host      X / C  Copy the IP      Y / F  Allow in Firewall      Esc / B  Back",
+         f_small, lx, y + h - 66, lw, 24);
+    color(1, 1, 1, 0.5f);
+    text(L"The server keeps running while the launcher is open (Online > Stop hosting ends it). Help: Online > How online play works.",
+         f_small, lx, y + h - 40, lw, 24);
+}
+
+static void draw_text_entry(float t)
+{
+    float x = 240, y = 200, w = 800, h = 320;
+    dim(0.55f);
+    panel(x, y, w, h);
+    color(1, 1, 1);
+    text(g_te.title, f_h1, x + 40, y + 34, w - 80, 36);
+    color(1, 1, 1, 0.85f);
+    text(g_te.help, f_body, x + 40, y + 84, w - 80, 70);
+    D2D1_ROUNDED_RECT box = D2D1::RoundedRect(D2D1::RectF(x + 40, y + 166, x + w - 40, y + 216), 8, 8);
+    color(1, 1, 1, 0.08f);
+    g_rt->FillRoundedRectangle(box, g_brush);
+    color(T->tint.r, T->tint.g, T->tint.b, 0.6f);
+    g_rt->DrawRoundedRectangle(box, g_brush, 1.4f);
+    bool caret = fmodf(t, 1.0f) < 0.55f;
+    color(1, 1, 1);
+    text(g_te.value + (caret ? L"|" : L" "), f_item, x + 56, y + 165, w - 112, 52);
+    accent(0.9f);
+    text(L"Type it      Ctrl+V / X  Paste      Enter / A  OK      Esc / B  Cancel", f_small, x + 40, y + h - 48, w - 80, 24);
+}
+
+static void draw_busy(float t)
+{
+    float x = 290, y = 250, w = 700, h = 200;
+    dim(0.55f);
+    panel(x, y, w, h);
+    color(1, 1, 1);
+    text(g_msg_title, f_h1, x + 40, y + 34, w - 80, 36);
+    color(1, 1, 1, 0.88f);
+    text(g_msg_text, f_body, x + 40, y + 88, w - 80, 60);
+    accent(0.9f);
+    int dots = (int)(t * 3) % 4;
+    text(std::wstring(dots, L'•'), f_body, x + 40, y + h - 48, 100, 24);
+}
+
 static void render()
 {
     create_target();
@@ -1112,21 +1979,44 @@ static void render()
         if (g_mode == Mode::Message) draw_dialog(false);
         if (g_mode == Mode::Confirm) draw_dialog(true);
         if (g_mode == Mode::Choice) draw_choice();
+        if (g_mode == Mode::Info) draw_info();
+        if (g_mode == Mode::Host) draw_host();
+        if (g_mode == Mode::Text) draw_text_entry(t);
+        if (g_mode == Mode::Busy) draw_busy(t);
     }
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) release_target();
 }
 
 // ------------------------------------------------------------- input
 
-enum Key { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK };
+enum Key { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK, K_X, K_Y };
 
 static void on_key(Key k)
 {
-    if (g_mode == Mode::Updating) return;   // the update finishes on its own
+    if (g_mode == Mode::Updating || g_mode == Mode::Busy) return;   // these finish on their own
+    if (g_mode == Mode::Info) {
+        if (k == K_LEFT && g_info_page > 0) g_info_page--;
+        else if ((k == K_RIGHT || k == K_OK) && g_info_page + 1 < (int)g_info.size()) g_info_page++;
+        else if (k == K_BACK || k == K_OK) g_mode = Mode::Menu;
+        return;
+    }
+    if (g_mode == Mode::Host) {
+        if (k == K_OK) host_play();
+        else if (k == K_X) host_copy();
+        else if (k == K_Y) fw_allow();
+        else if (k == K_BACK) g_mode = Mode::Menu;
+        return;
+    }
+    if (g_mode == Mode::Text) {
+        if (k == K_OK) { g_mode = Mode::Menu; auto f = g_te.ok; if (f) f(g_te.value); }
+        else if (k == K_BACK) g_mode = Mode::Menu;
+        else if (k == K_X) text_type(trim(get_clipboard()));
+        return;
+    }
     if (g_mode == Mode::Message) { if (k == K_OK || k == K_BACK) g_mode = Mode::Menu; return; }
     if (g_mode == Mode::Confirm) {
         if (k == K_OK) { g_mode = Mode::Menu; auto f = g_confirm_yes; if (f) f(); }
-        else if (k == K_BACK) g_mode = Mode::Menu;
+        else if (k == K_BACK) { g_mode = Mode::Menu; auto f = g_confirm_no; if (f) f(); }
         return;
     }
     if (g_mode == Mode::Choice) {
@@ -1159,6 +2049,8 @@ static void on_key(Key k)
     case K_BACK:
         if (c.sel > 0) c.sel = 0;
         else if (g_overlay) back_to_game();
+        break;
+    default:
         break;
     }
 }
@@ -1401,6 +2293,144 @@ static int copy_over(const std::wstring& from, const std::wstring& to, const std
     return failed;
 }
 
+// ------------------------------------------------------------- save import
+//
+// A save made in RPCS3 (or on a PS3, decrypted) is a folder named
+// <title id>__CASTLEVANIA-HOD-SAVE with PARAM.SFO and USR-DATA. RPCS3 keeps
+// them in dev_hdd0\home\<user>\savedata. The game's own goes to
+// gamedata\dev_hdd0\home\00000001\savedata\NPUB30505__CASTLEVANIA-HOD-SAVE.
+
+static const wchar_t kSaveSuffix[] = L"__CASTLEVANIA-HOD-SAVE";
+static const wchar_t kSaveName[] = L"NPUB30505__CASTLEVANIA-HOD-SAVE";
+
+static bool is_save_dir(const std::wstring& d)
+{
+    std::wstring n = base_name(d);
+    return n.size() > wcslen(kSaveSuffix) && n.compare(n.size() - wcslen(kSaveSuffix), std::wstring::npos, kSaveSuffix) == 0 &&
+           file_exists(d + L"\\PARAM.SFO") && file_exists(d + L"\\USR-DATA");
+}
+
+// The save under a picked folder: the folder itself, or below it in the
+// places RPCS3 and a PS3's USB copy keep saves.
+static std::wstring find_save(const std::wstring& root, int depth = 0)
+{
+    if (is_save_dir(root)) return root;
+    if (depth >= 5) return L"";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    std::vector<std::wstring> dirs;
+    do {
+        std::wstring n = fd.cFileName;
+        if (n == L"." || n == L".." || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        std::wstring l = n;
+        for (auto& c : l) c = towlower(c);
+        // Only the folders a save can be under: RPCS3's tree, a USB copy's, saves.
+        if (depth == 0 || l == L"dev_hdd0" || l == L"home" || l == L"savedata" || l == L"ps3" ||
+            (l.size() == 8 && l.find_first_not_of(L"0123456789") == std::wstring::npos) ||
+            l.find(L"castlevania-hod-save") != std::wstring::npos)
+            dirs.push_back(root + L"\\" + n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    for (const auto& d : dirs) if (is_save_dir(d)) return d;
+    for (const auto& d : dirs) { std::wstring f = find_save(d, depth + 1); if (!f.empty()) return f; }
+    return L"";
+}
+
+// A save straight from a PS3 is encrypted: its data looks random. The game's
+// own data is mostly zeros.
+static bool save_encrypted(const std::wstring& dir)
+{
+    FILE* f = _wfopen((dir + L"\\USR-DATA").c_str(), L"rb");
+    if (!f) return false;
+    std::vector<unsigned char> b(65536);
+    size_t n = fread(b.data(), 1, b.size(), f);
+    fclose(f);
+    if (n < 256) return false;
+    size_t zeros = 0;
+    for (size_t i = 0; i < n; ++i) zeros += b[i] == 0;
+    return zeros * 20 < n;   // under 5% zeros
+}
+
+// The title id inside PARAM.SFO names the save's folder; a save from another
+// release gets NPUB30505's (the same length, swapped in place).
+static void save_rename_sfo(const std::wstring& dir, const std::string& from_id)
+{
+    if (from_id.empty() || from_id == "NPUB30505") return;
+    std::wstring p = dir + L"\\PARAM.SFO";
+    FILE* f = _wfopen(p.c_str(), L"r+b");
+    if (!f) return;
+    std::vector<char> b(65536);
+    size_t n = fread(b.data(), 1, b.size(), f);
+    b.resize(n);
+    bool changed = false;
+    for (size_t i = 0; i + from_id.size() <= n; ++i)
+        if (memcmp(&b[i], from_id.data(), from_id.size()) == 0) { memcpy(&b[i], "NPUB30505", 9); changed = true; }
+    if (changed) { fseek(f, 0, SEEK_SET); fwrite(b.data(), 1, b.size(), f); }
+    fclose(f);
+}
+
+static void import_save()
+{
+    if (game_window()) {
+        message(L"Import a save", L"Close the game first: it keeps its save open while it runs.");
+        return;
+    }
+    std::wstring picked = pick_folder(g_hwnd, L"RPCS3's folder, or the save's folder (..._CASTLEVANIA-HOD-SAVE)");
+    if (picked.empty()) return;
+    std::wstring src = find_save(picked);
+    if (src.empty()) {
+        message(L"No save found",
+                L"There's no Harmony of Despair save in that folder. Pick RPCS3's folder (the one with rpcs3.exe), "
+                L"or the save itself: a folder whose name ends in __CASTLEVANIA-HOD-SAVE.");
+        return;
+    }
+    if (save_encrypted(src)) {
+        message(L"This save is encrypted",
+                L"It comes straight from a PS3, which encrypts saves. Decrypt it on the PS3 first (Apollo Save Tool "
+                L"can), copy it again, and import that copy.");
+        return;
+    }
+    std::wstring dst_parent = g_root + L"\\gamedata\\dev_hdd0\\home\\00000001\\savedata";
+    std::wstring dst = dst_parent + L"\\" + kSaveName;
+    if (_wcsicmp(src.c_str(), dst.c_str()) == 0) { message(L"Import a save", L"That is already this game's save."); return; }
+    bool have = dir_exists(dst);
+    confirm(L"Import this save?",
+            src + L"\n" + (have ? L"It replaces your current save. A copy of yours goes to save-backups first."
+                                : L"You have no save yet, so nothing is replaced."),
+            [src, dst, dst_parent, have] {
+        if (have) {
+            SYSTEMTIME st; GetLocalTime(&st);
+            wchar_t stamp[64];
+            swprintf(stamp, 64, L"%04d-%02d-%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond);
+            CreateDirectoryW((g_root + L"\\save-backups").c_str(), nullptr);
+            std::wstring backup = g_root + L"\\save-backups\\" + stamp + L"_before_import";
+            if (copy_over(g_root + L"\\gamedata", backup, {}) != 0) {
+                message(L"Import a save", L"Your save could not be backed up, so nothing was changed.");
+                return;
+            }
+        }
+        SHCreateDirectoryExW(nullptr, dst_parent.c_str(), nullptr);
+        if (have) {   // replace, not merge: no file of the old save stays behind
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((dst + L"\\*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((dst + L"\\" + fd.cFileName).c_str()); }
+                while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+        if (copy_over(src, dst, {}) != 0) {
+            message(L"Import a save", L"Some of the save's files could not be copied. Your old save is in save-backups.");
+            return;
+        }
+        std::wstring n = base_name(src);
+        save_rename_sfo(dst, narrow(n.substr(0, n.size() - wcslen(kSaveSuffix))));
+        message(L"Save imported", L"Play to continue from it.");
+    });
+}
+
 // A fingerprint of every file under dir (names, sizes and contents), to make
 // sure the saves are exactly as they were.
 static unsigned long long tree_hash(const std::wstring& dir, const std::wstring& rel = L"")
@@ -1431,6 +2461,7 @@ static unsigned long long tree_hash(const std::wstring& dir, const std::wstring&
 
 static void apply_update()
 {
+    stop_hosting();   // online\psnr.exe is one of the files the update replaces
     std::wstring url, latest;
     {
         std::lock_guard<std::mutex> lk(g_upd.m);
@@ -1649,6 +2680,8 @@ static void poll_pad()
         if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) on_key(K_DOWN);
         if (pressed & XINPUT_GAMEPAD_A) on_key(K_OK);
         if (pressed & XINPUT_GAMEPAD_B) on_key(K_BACK);
+        if (pressed & XINPUT_GAMEPAD_X) on_key(K_X);
+        if (pressed & XINPUT_GAMEPAD_Y) on_key(K_Y);
     }
     prev = b;
 }
@@ -1668,7 +2701,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (g_rt) g_rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
         return 0;
     case WM_KEYDOWN:
+        if (g_mode == Mode::Text) {   // typing: the letters arrive as WM_CHAR
+            if (wp == VK_RETURN) on_key(K_OK);
+            else if (wp == VK_ESCAPE) on_key(K_BACK);
+            else if (wp == VK_BACK && !g_te.value.empty()) g_te.value.pop_back();
+            else if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) on_key(K_X);
+            return 0;
+        }
         switch (wp) {
+        case 'C': on_key(K_X); break;
+        case 'F': on_key(K_Y); break;
         case VK_LEFT: on_key(K_LEFT); break;
         case VK_RIGHT: on_key(K_RIGHT); break;
         case VK_UP: on_key(K_UP); break;
@@ -1676,6 +2718,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         case VK_RETURN: case VK_SPACE: on_key(K_OK); break;
         case VK_ESCAPE: case VK_BACK: on_key(K_BACK); break;
         }
+        return 0;
+    case WM_CHAR:
+        if (g_mode == Mode::Text && wp >= 32 && !(GetKeyState(VK_CONTROL) & 0x8000)) text_type(std::wstring(1, (wchar_t)wp));
         return 0;
     case WM_MOUSEWHEEL:
         on_key(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? K_UP : K_DOWN);
@@ -1733,6 +2778,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show)
         return 0;
     }
     find_root();
+    { WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa); }   // Online: address checks
     init_settings();
     load_theme();
     {   // a launcher left behind by an update (renamed so the new one could be written)
@@ -1782,12 +2828,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show)
         }
         poll_install();
         poll_update();
+        poll_busy();
         if (!IsWindowVisible(g_hwnd) || IsIconic(g_hwnd)) { Sleep(50); continue; }
         poll_pad();
         render();        // EndDraw waits for the display's refresh
     }
 out:
     if (g_job) CloseHandle(g_job);  // kill-on-close: no installer is left running
+    upnp_close();                              // the router stops forwarding
+    if (g_psnr_job) CloseHandle(g_psnr_job);   // nor an online server
     release_target();
     if (g_single) CloseHandle(g_single);
     CoUninitialize();

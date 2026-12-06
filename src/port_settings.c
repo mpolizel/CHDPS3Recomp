@@ -3,8 +3,11 @@
  *
  * config.ini sits in the install folder; the launcher's Settings category
  * writes it. Read before the renderer starts:
- *   [Display] Resolution=1920x1080|1280x720   the image the game is presented at
+ *   [Display] Resolution=3840x2160|2560x1440|1920x1080|1280x720   the image the game is presented at
+ *             (the game draws 1920x1080; 3840x2160, an exact 2x, is scaled sharp)
  *             VSync=1|0
+ *   [Controls] KeyboardP1=0|1                 the keyboard is player 1, controllers 2 to 4
+ *              SwapPlayers=0|1                players 1 and 2 trade places
  * Applied live while the game runs (the file is watched):
  *   [Display] Mode=windowed|fullscreen        (borderless fullscreen)
  *             Aspect=keep|stretch             fullscreen on a screen of another shape:
@@ -147,6 +150,10 @@ void port_settings_early(unsigned* out_w, unsigned* out_h)
      * far" (a guess other titles need). This game samples none such: at 1080p
      * its 1920x1080 title art matched the display and was drawn black. */
     if (!getenv("SCREEN_AS_TEX")) _putenv_s("SCREEN_AS_TEX", "0");
+    /* Local co-op (libs/input/cellPad.c): the keyboard as player 1 beside a
+     * controller, and players 1 and 2 swapped. */
+    if (ini_int("Controls", "KeyboardP1", 0) && !getenv("PAD_KEYBOARD_P1")) _putenv_s("PAD_KEYBOARD_P1", "1");
+    if (ini_int("Controls", "SwapPlayers", 0) && !getenv("PAD_SWAP12")) _putenv_s("PAD_SWAP12", "1");
     log_header(w, h);
 }
 

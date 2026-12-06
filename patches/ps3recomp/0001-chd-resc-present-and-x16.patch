@@ -132,7 +132,7 @@ index a21adb80..52184be6 100644
          /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
          { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index ab241cfa..b6117047 100644
+index ab241cfa..a4faf7bb 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -235,6 +235,8 @@ static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0;
@@ -153,7 +153,7 @@ index ab241cfa..b6117047 100644
  #define PADKEY_RETURN 36
  #define PADKEY_TAB 48
  #elif PAD_BACKEND_SDL2
-@@ -297,10 +301,18 @@ static int pad_key_down(int key)
+@@ -297,10 +301,24 @@ static int pad_key_down(int key)
  #define PADKEY_W SDL_SCANCODE_W
  #define PADKEY_1 SDL_SCANCODE_1
  #define PADKEY_2 SDL_SCANCODE_2
@@ -168,11 +168,17 @@ index ab241cfa..b6117047 100644
 + * drive menus without synthesised key events, which the game can miss while
 + * a screen is changing. Zero in normal play. */
 +volatile u32 g_pad_inject_buttons = 0;
++/* The same for port 1, a second player, connected while non-zero. */
++volatile u32 g_pad_inject_buttons_p2 = 0;
++
++/* Which XInput slot each PS3 port reads (-1: none, the keyboard or nothing),
++ * for rumble. pad_arrange() sets it after each poll. */
++static int s_port_slot[PAD_MAX_HOST_PORTS] = { 0, 1, 2, 3 };
 +
  static void pad_poll_keyboard(void)
  {
      static int off = -1;
-@@ -308,6 +320,17 @@ static void pad_poll_keyboard(void)
+@@ -308,6 +326,17 @@ static void pad_poll_keyboard(void)
      if (off) return;
  
      PadHostState* hs = &s_host_state[0];
@@ -190,7 +196,7 @@ index ab241cfa..b6117047 100644
      if (!pad_host_window_focused()) {
          /* Release everything on focus loss, or a key held while alt-tabbing
           * would stay down forever. */
-@@ -326,6 +349,7 @@ static void pad_poll_keyboard(void)
+@@ -326,6 +355,7 @@ static void pad_poll_keyboard(void)
          { PADKEY_Q,      CELL_PAD_CTRL_L1 },      { PADKEY_W,     CELL_PAD_CTRL_R1 },
          { PADKEY_1,      CELL_PAD_CTRL_L2 },      { PADKEY_2,     CELL_PAD_CTRL_R2 },
          { PADKEY_RETURN, CELL_PAD_CTRL_START },   { PADKEY_TAB,   CELL_PAD_CTRL_SELECT },
@@ -198,7 +204,7 @@ index ab241cfa..b6117047 100644
      };
  
      u16 btns = 0;
-@@ -338,7 +362,13 @@ static void pad_poll_keyboard(void)
+@@ -338,7 +368,13 @@ static void pad_poll_keyboard(void)
                           (btns & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
      hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
                           (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
@@ -212,7 +218,7 @@ index ab241cfa..b6117047 100644
      hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
      hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
  
-@@ -439,6 +469,19 @@ static void pad_poll_xinput(void)
+@@ -439,6 +475,19 @@ static void pad_poll_xinput(void)
          s_pad_empty_until[i] = 0;
  
          s_host_state[i].connected = 1;
@@ -232,6 +238,1234 @@ index ab241cfa..b6117047 100644
          XINPUT_GAMEPAD* gp = &state.Gamepad;
  
          /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
+@@ -789,6 +838,54 @@ static unsigned long long pad_now_ms(void)
+ #endif
+ }
+ 
++/* Local co-op: which player each device is. By default XInput slot i is
++ * PS3 port i, and the keyboard is port 0 only while no controller is there.
++ *   PAD_KEYBOARD_P1=1  the keyboard is always player 1, controllers are
++ *                      players 2, 3, 4 (keyboard plus one pad on one PC)
++ *   PAD_SWAP12=1       players 1 and 2 trade places (Windows decides the
++ *                      controllers' order), when both are there */
++static void pad_inject_state(PadHostState* hs, u32 b)
++{
++    hs->buttons = (u16)b;
++    hs->connected = 1;
++    hs->analog_lx = (u8)((b & CELL_PAD_CTRL_LEFT) ? 0 : (b & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
++    hs->analog_ly = (u8)((b & CELL_PAD_CTRL_UP) ? 0 : (b & CELL_PAD_CTRL_DOWN) ? 255 : 128);
++    hs->analog_rx = hs->analog_ry = 128;
++    hs->trigger_l2 = (u8)((b & CELL_PAD_CTRL_L2) ? 255 : 0);
++    hs->trigger_r2 = (u8)((b & CELL_PAD_CTRL_R2) ? 255 : 0);
++}
++
++static void pad_arrange(void)
++{
++    static int kb_first = -1, swap = -1;
++    if (kb_first < 0) {
++        const char* e = getenv("PAD_KEYBOARD_P1");
++        kb_first = e && *e == '1';
++        e = getenv("PAD_SWAP12");
++        swap = e && *e == '1';
++    }
++    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) s_port_slot[i] = s_host_state[i].connected ? i : -1;
++    if (kb_first) {
++        for (int i = PAD_MAX_HOST_PORTS - 1; i > 0; i--) {
++            s_host_state[i] = s_host_state[i - 1];
++            s_port_slot[i] = s_port_slot[i - 1];
++        }
++        pad_host_release(&s_host_state[0]);
++        s_host_state[0].connected = 0;
++        s_port_slot[0] = -1;
++    }
++    if (!s_host_state[0].connected) pad_poll_keyboard();
++    if (g_pad_inject_buttons_p2) { pad_inject_state(&s_host_state[1], g_pad_inject_buttons_p2); s_port_slot[1] = -1; }
++    if (swap && s_host_state[0].connected && s_host_state[1].connected) {
++        PadHostState t = s_host_state[0];
++        s_host_state[0] = s_host_state[1];
++        s_host_state[1] = t;
++        int ts = s_port_slot[0];
++        s_port_slot[0] = s_port_slot[1];
++        s_port_slot[1] = ts;
++    }
++}
++
+ static void pad_poll_backend(void)
+ {
+     static unsigned long long s_last_ms = 0;
+@@ -806,7 +903,7 @@ static void pad_poll_backend(void)
+ #elif PAD_BACKEND_SDL2
+     pad_poll_sdl2();
+ #endif
+-    if (!s_host_state[0].connected) pad_poll_keyboard();
++    pad_arrange();
+     pad_track_assign();
+     pad_unlock();
+ }
+@@ -1507,11 +1604,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+ 
+ #if PAD_BACKEND_XINPUT
+     /* XInput keeps the motors at what they were last set to: no renewal. */
+-    if (s_host_state[port_no].connected) {
++    if (s_host_state[port_no].connected && s_port_slot[port_no] >= 0) {
+         XINPUT_VIBRATION vib;
+         vib.wLeftMotorSpeed  = (WORD)lo;
+         vib.wRightMotorSpeed = (WORD)hi;
+-        if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
++        if (p_xi_set_state) p_xi_set_state((DWORD)s_port_slot[port_no], &vib);
+     }
+ #endif
+ 
+diff --git a/libs/network/cellRudp.c b/libs/network/cellRudp.c
+index e58c4a8c..28e86590 100644
+--- a/libs/network/cellRudp.c
++++ b/libs/network/cellRudp.c
+@@ -141,3 +141,775 @@ s32 cellRudpPoll(CellRudpCtxId ctxId, s32 events, s32* revents, u32 timeoutMs)
+     if (revents) vm_write32((u32)(uintptr_t)revents, (u32)0);
+     return CELL_OK;
+ }
++
++/* ===========================================================================
++ * Online cellRudp (PS3_NET_ONLINE)
++ *
++ * The functions above are an offline model with invented signatures. Online,
++ * rudp_host_register() puts the real API in front of them: the one the
++ * PS Vita documents as sceRudp, which is the same library. Castlevania:
++ * Harmony of Despair carries its match traffic over it once signaling has
++ * connected the room's members; without it the joiner waits on "Searching
++ * for teams..." for ever.
++ *
++ * Only instances of this runtime talk to each other, so the wire format is
++ * our own, not Sony's: a 20-byte header on the title's P2P datagram socket
++ * (the one it passes to cellRudpBind), SYN to open from both sides at once
++ * (titles call cellRudpInitiate on both peers), DATA with a cumulative ACK,
++ * go-back-N retransmission, and FIN. Messages bigger than one segment are
++ * split and put back together; message mode hands one whole message to each
++ * cellRudpRead, stream mode (CELL_RUDP_OPTION_STREAM) as many bytes as fit.
++ *
++ * A host thread (the "internal I/O thread" titles enable) receives and
++ * retransmits. The title's context event handler is a guest function, so it
++ * is only ever called on the title's own thread, from inside its cellRudp
++ * calls -- cellRudpPollWait above all, which titles loop on.
++ * =========================================================================*/
++
++#include "../../runtime/ppu/ppu_context.h"
++#include "../../runtime/memory/vm_watch_hooks.h"
++#include "ps3emu/guest_call.h"
++#include "ps3emu/nid.h"
++#include <stdlib.h>
++#include <stddef.h>
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  include <windows.h>
++static SRWLOCK s_rl = SRWLOCK_INIT;
++#  define RLOCK()   AcquireSRWLockExclusive(&s_rl)
++#  define RUNLOCK() ReleaseSRWLockExclusive(&s_rl)
++static uint64_t now_ms(void) { return GetTickCount64(); }
++static void rsleep(int ms) { Sleep((DWORD)ms); }
++#else
++#  include <pthread.h>
++#  include <time.h>
++#  include <unistd.h>
++static pthread_mutex_t s_rl = PTHREAD_MUTEX_INITIALIZER;
++#  define RLOCK()   pthread_mutex_lock(&s_rl)
++#  define RUNLOCK() pthread_mutex_unlock(&s_rl)
++static uint64_t now_ms(void)
++{
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint64_t)t.tv_sec * 1000u + (uint64_t)(t.tv_nsec / 1000000);
++}
++static void rsleep(int ms) { usleep((useconds_t)ms * 1000u); }
++#endif
++
++extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
++extern int  net_p2p_host_send(int32_t s, const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port);
++extern int  net_p2p_host_recv(int32_t s, void* buf, uint32_t cap, uint8_t ip[4], uint16_t* port, int timeout_ms);
++
++/* The real error codes (the offline model above numbers its own). */
++#define RU_ERR_NOT_INITIALIZED     0x80770001u
++#define RU_ERR_ALREADY_INITIALIZED 0x80770002u
++#define RU_ERR_INVALID_CONTEXT_ID  0x80770003u
++#define RU_ERR_INVALID_ARGUMENT    0x80770004u
++#define RU_ERR_INVALID_OPTION      0x80770005u
++#define RU_ERR_MEMORY              0x80770007u
++#define RU_ERR_CONN_RESET          0x80770009u
++#define RU_ERR_CONN_TIMEOUT        0x8077000bu
++#define RU_ERR_NOT_BOUND           0x80770013u
++#define RU_ERR_WOULDBLOCK          0x80770016u
++#define RU_ERR_INVALID_POLL_ID     0x8077001fu
++#define RU_ERR_TOO_MANY_CONTEXTS   0x80770020u
++
++#define RU_EV_CLOSED      1
++#define RU_EV_ESTABLISHED 2
++#define RU_EV_ERROR       3
++#define RU_EV_WRITABLE    4
++#define RU_EV_READABLE    5
++#define RU_EV_FLUSHED     6
++
++#define RU_ST_IDLE        0
++#define RU_ST_CLOSED      1
++#define RU_ST_SYN_SENT    2
++#define RU_ST_ESTABLISHED 4
++
++#define RU_POLL_READ  0x0001
++#define RU_POLL_WRITE 0x0002
++#define RU_POLL_FLUSH 0x0004
++#define RU_POLL_ERROR 0x0008
++
++#define RU_OPT_NONBLOCK 7
++#define RU_OPT_STREAM   8
++#define RU_OPT_MAX      20
++#define RU_MSG_DONTWAIT 0x01
++
++#define RU_CTX_MAX   32
++#define RU_POLL_MAX  8
++#define RU_POLL_ENT  32
++#define RU_SEG       1200          /* payload bytes per datagram */
++#define RU_WINDOW    64            /* segments in flight */
++#define RU_SNDBUF    (256 * 1024)  /* what GetSizeWritable offers */
++#define RU_RTO_MS    120
++#define RU_SYN_MS    200
++#define RU_TIMEOUT_MS 20000        /* no answer at all: the peer is gone */
++
++/* Wire header, big-endian. */
++enum { T_SYN = 1, T_SYNACK = 2, T_DATA = 3, T_ACK = 4, T_FIN = 5 };
++#define HDR 20
++static const uint8_t k_magic[4] = { 'R', 'U', 'D', '1' };
++
++typedef struct seg { struct seg* next; uint32_t seq; uint16_t len; uint8_t more; uint8_t pad; uint64_t sent; uint8_t data[RU_SEG]; } seg;
++typedef struct msg { struct msg* next; uint32_t len, off; uint8_t data[1]; } msg;
++
++typedef struct {
++    int      in_use;
++    uint32_t handler, arg;       /* guest OPD of the context event handler */
++    int32_t  soc;                /* the title's P2P datagram socket */
++    uint16_t vport, peer_vport;
++    uint8_t  peer_ip[4];
++    uint16_t peer_port;
++    int      state;
++    uint32_t opt[RU_OPT_MAX];
++    /* send side */
++    uint32_t snd_next, snd_una;  /* next seq to assign, oldest unacked */
++    seg     *unacked, *unacked_tail, *queued, *queued_tail;
++    uint32_t queued_bytes;
++    uint64_t syn_sent, last_heard, opened;
++    /* receive side */
++    uint32_t rcv_next;
++    uint8_t* asm_buf; uint32_t asm_len, asm_cap;
++    msg     *rq, *rq_tail;
++    uint32_t rq_bytes;
++    /* events for the title, delivered on its thread */
++    uint32_t pending;            /* bit (1 << RU_EV_*) */
++    int32_t  err;
++} rctx;
++
++typedef struct { int in_use; int n; struct { int32_t ctx; uint16_t ev; } e[RU_POLL_ENT]; } rpoll;
++
++static int      s_ru_init = 0;
++static int      s_ru_thread = 0, s_ru_stop = 0;
++static uint32_t s_ev_handler = 0, s_ev_arg = 0;
++static rctx     s_rc[RU_CTX_MAX];
++static rpoll    s_rp[RU_POLL_MAX];
++
++static int ru_trace(void)
++{
++    static int t = -1;
++    if (t < 0) t = getenv("PS3_RUDP_TRACE") ? 1 : 0;
++    return t;
++}
++#define RT(...) do { if (ru_trace()) { printf("[cellRudp] " __VA_ARGS__); printf("\n"); } } while (0)
++
++static rctx* ctx_of(int32_t id) { return (id >= 1 && id < RU_CTX_MAX && s_rc[id].in_use) ? &s_rc[id] : NULL; }
++
++static void put32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
++static void put16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
++static uint32_t get32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
++static uint16_t get16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
++
++/* Caller holds the lock. */
++static void send_pkt(rctx* c, int type, uint8_t more, uint32_t seq, const uint8_t* data, uint16_t len)
++{
++    uint8_t b[HDR + RU_SEG];
++    memcpy(b, k_magic, 4);
++    b[4] = (uint8_t)type; b[5] = more;
++    put16(b + 6, c->peer_vport); put16(b + 8, c->vport); put16(b + 10, 0);
++    put32(b + 12, seq); put32(b + 16, c->rcv_next);
++    if (len) memcpy(b + HDR, data, len);
++    net_p2p_host_send(c->soc, b, HDR + len, c->peer_ip, c->peer_port);
++}
++
++static void free_ctx_data(rctx* c)
++{
++    seg* s; msg* m;
++    while ((s = c->unacked)) { c->unacked = s->next; free(s); }
++    while ((s = c->queued))  { c->queued = s->next; free(s); }
++    while ((m = c->rq))      { c->rq = m->next; free(m); }
++    free(c->asm_buf);
++    c->unacked_tail = c->queued_tail = NULL; c->rq_tail = NULL;
++    c->asm_buf = NULL; c->asm_len = c->asm_cap = 0;
++    c->queued_bytes = c->rq_bytes = 0;
++}
++
++static void set_closed(rctx* c, int32_t err)
++{
++    if (c->state == RU_ST_CLOSED) return;
++    c->state = RU_ST_CLOSED;
++    c->err = err;
++    c->pending |= err ? (1u << RU_EV_ERROR) : (1u << RU_EV_CLOSED);
++    RT("ctx %d closed (err 0x%08X)", (int)(c - s_rc), (unsigned)err);
++}
++
++static void establish(rctx* c)
++{
++    if (c->state == RU_ST_ESTABLISHED) return;
++    c->state = RU_ST_ESTABLISHED;
++    c->pending |= (1u << RU_EV_ESTABLISHED) | (1u << RU_EV_WRITABLE);
++    RT("ctx %d established with %u.%u.%u.%u:%u vport %u", (int)(c - s_rc),
++       c->peer_ip[0], c->peer_ip[1], c->peer_ip[2], c->peer_ip[3], c->peer_port, c->peer_vport);
++}
++
++/* Move queued segments into the window and send them. Lock held. */
++static void pump_send(rctx* c, uint64_t t)
++{
++    if (c->state != RU_ST_ESTABLISHED) return;
++    while (c->queued && c->snd_next - c->snd_una < RU_WINDOW) {
++        seg* s = c->queued;
++        c->queued = s->next;
++        if (!c->queued) c->queued_tail = NULL;
++        c->queued_bytes -= s->len;
++        s->next = NULL;
++        s->seq = c->snd_next++;
++        s->sent = t;
++        /* The timeout counts from the first segment still waiting, not from
++         * the last packet heard: an idle context (HoD's second one is silent
++         * through the menus) otherwise "timed out" on its very first write. */
++        if (!c->unacked) c->last_heard = t;
++        if (c->unacked_tail) c->unacked_tail->next = s; else c->unacked = s;
++        c->unacked_tail = s;
++        send_pkt(c, T_DATA, s->more, s->seq, s->data, s->len);
++    }
++}
++
++static void on_packet(int32_t soc, const uint8_t* b, int n, const uint8_t ip[4], uint16_t port, uint64_t t)
++{
++    if (n < HDR || memcmp(b, k_magic, 4)) return;   /* not ours */
++    int type = b[4];
++    uint16_t dst = get16(b + 6), src = get16(b + 8);
++    uint32_t seq = get32(b + 12), ack = get32(b + 16);
++    /* The context this packet is for: ours on its destination vport talking
++     * to its source vport. HoD opens two contexts per peer, both initiated
++     * toward the peer's vport 1 -- ours on vports 1 and 2 -- and the peer does
++     * the same, so context 2's packets arrive as 2 -> 1 at a peer whose
++     * context 2 is also 2 -> 1. With no exact match, the mirror pairs them:
++     * each side's context k with the other's context k. */
++    rctx* c = NULL;
++    for (int pass = 0; pass < 2 && !c; pass++)
++        for (int i = 1; i < RU_CTX_MAX; i++) {
++            rctx* x = &s_rc[i];
++            if (!x->in_use || x->soc != soc) continue;
++            if (x->state == RU_ST_IDLE || x->state == RU_ST_CLOSED) continue;
++            if (memcmp(x->peer_ip, ip, 4) || x->peer_port != port) continue;
++            if (pass == 0 ? (x->vport != dst || x->peer_vport != src)
++                          : (x->vport != src || x->peer_vport != dst)) continue;
++            c = x; break;
++        }
++    if (!c) { RT("packet type %d for vport %u from %u.%u.%u.%u:%u matches no context", type, dst, ip[0], ip[1], ip[2], ip[3], port); return; }
++    c->last_heard = t;
++    switch (type) {
++    case T_SYN:
++        send_pkt(c, T_SYNACK, 0, 0, NULL, 0);
++        establish(c);
++        break;
++    case T_SYNACK:
++        establish(c);
++        break;
++    case T_FIN:
++        set_closed(c, 0);
++        break;
++    case T_ACK:
++    case T_DATA:
++        if (c->state == RU_ST_SYN_SENT) establish(c);   /* their SYNACK was lost */
++        /* Cumulative ack: everything before `ack` arrived. */
++        while (c->unacked && (int32_t)(ack - c->unacked->seq) > 0) {
++            seg* s = c->unacked;
++            c->unacked = s->next;
++            if (!c->unacked) c->unacked_tail = NULL;
++            free(s);
++        }
++        if ((int32_t)(ack - c->snd_una) > 0) {
++            c->snd_una = ack;
++            if (!c->unacked && !c->queued) c->pending |= (1u << RU_EV_FLUSHED);
++            c->pending |= (1u << RU_EV_WRITABLE);
++        }
++        if (type == T_DATA) {
++            if (seq == c->rcv_next) {
++                uint32_t len = (uint32_t)(n - HDR);
++                if (c->asm_len + len > c->asm_cap) {
++                    uint32_t cap = c->asm_cap ? c->asm_cap * 2 : 4096;
++                    while (cap < c->asm_len + len) cap *= 2;
++                    uint8_t* nb = (uint8_t*)realloc(c->asm_buf, cap);
++                    if (!nb) break;
++                    c->asm_buf = nb; c->asm_cap = cap;
++                }
++                memcpy(c->asm_buf + c->asm_len, b + HDR, len);
++                c->asm_len += len;
++                c->rcv_next++;
++                if (!b[5]) {                     /* last segment of a message */
++                    msg* m = (msg*)malloc(sizeof(msg) + c->asm_len);
++                    if (m) {
++                        m->next = NULL; m->len = c->asm_len; m->off = 0;
++                        memcpy(m->data, c->asm_buf, c->asm_len);
++                        if (c->rq_tail) c->rq_tail->next = m; else c->rq = m;
++                        c->rq_tail = m;
++                        c->rq_bytes += m->len;
++                        c->pending |= (1u << RU_EV_READABLE);
++                    }
++                    c->asm_len = 0;
++                }
++            }
++            /* In order, a repeat, or ahead of a gap: say where we are. */
++            send_pkt(c, T_ACK, 0, 0, NULL, 0);
++        }
++        pump_send(c, t);
++        break;
++    }
++}
++
++static void timers(uint64_t t)
++{
++    for (int i = 1; i < RU_CTX_MAX; i++) {
++        rctx* c = &s_rc[i];
++        if (!c->in_use) continue;
++        if (c->state == RU_ST_SYN_SENT) {
++            if (t - c->opened > RU_TIMEOUT_MS) { set_closed(c, (int32_t)RU_ERR_CONN_TIMEOUT); continue; }
++            if (t - c->syn_sent >= RU_SYN_MS) { send_pkt(c, T_SYN, 0, 0, NULL, 0); c->syn_sent = t; }
++        } else if (c->state == RU_ST_ESTABLISHED) {
++            if (c->unacked && t - c->last_heard > RU_TIMEOUT_MS) { set_closed(c, (int32_t)RU_ERR_CONN_RESET); continue; }
++            if (c->unacked && t - c->unacked->sent >= RU_RTO_MS)
++                for (seg* s = c->unacked; s; s = s->next) {   /* go-back-N */
++                    send_pkt(c, T_DATA, s->more, s->seq, s->data, s->len);
++                    s->sent = t;
++                }
++            pump_send(c, t);
++        }
++    }
++}
++
++#ifdef _WIN32
++static DWORD WINAPI io_thread(LPVOID unused)
++#else
++static void* io_thread(void* unused)
++#endif
++{
++    (void)unused;
++    uint8_t b[2048];
++    while (!s_ru_stop) {
++        int32_t socs[RU_CTX_MAX]; int ns = 0;
++        RLOCK();
++        for (int i = 1; i < RU_CTX_MAX; i++) {
++            if (!s_rc[i].in_use || s_rc[i].soc <= 0) continue;
++            int seen = 0;
++            for (int k = 0; k < ns; k++) if (socs[k] == s_rc[i].soc) seen = 1;
++            if (!seen) socs[ns++] = s_rc[i].soc;
++        }
++        RUNLOCK();
++        if (!ns) { rsleep(10); continue; }
++        for (int k = 0; k < ns; k++) {
++            uint8_t ip[4]; uint16_t port = 0;
++            /* Drain what is there; wait a little only on the first socket. */
++            for (int burst = 0; burst < 64; burst++) {
++                int n = net_p2p_host_recv(socs[k], b, sizeof(b), ip, &port, burst || k ? 0 : 5);
++                if (n <= 0) break;
++                RLOCK();
++                on_packet(socs[k], b, n, ip, port, now_ms());
++                RUNLOCK();
++            }
++        }
++        RLOCK();
++        timers(now_ms());
++        RUNLOCK();
++    }
++    return 0;
++}
++
++static void start_thread(void)
++{
++    if (s_ru_thread) return;
++    s_ru_thread = 1; s_ru_stop = 0;
++#ifdef _WIN32
++    HANDLE h = CreateThread(NULL, 0, io_thread, NULL, 0, NULL);
++    if (h) CloseHandle(h);
++#else
++    pthread_t th;
++    if (pthread_create(&th, NULL, io_thread, NULL) == 0) pthread_detach(th);
++#endif
++}
++
++/* Hand the title its context events, on its own thread. Not re-entered: a
++ * handler that calls back into cellRudp sees its events next time. */
++static void deliver(void)
++{
++    static int busy = 0;
++    if (busy || !g_ps3_guest_caller) return;
++    busy = 1;
++    for (int i = 1; i < RU_CTX_MAX; i++) {
++        uint32_t ev, h, a; int32_t err;
++        RLOCK();
++        if (!s_rc[i].in_use || !s_rc[i].pending || !s_rc[i].handler) { RUNLOCK(); continue; }
++        ev = s_rc[i].pending; s_rc[i].pending = 0;
++        h = s_rc[i].handler; a = s_rc[i].arg; err = s_rc[i].err;
++        RUNLOCK();
++        static const int order[] = { RU_EV_ESTABLISHED, RU_EV_WRITABLE, RU_EV_READABLE, RU_EV_FLUSHED, RU_EV_ERROR, RU_EV_CLOSED };
++        for (int k = 0; k < 6; k++) {
++            if (!(ev & (1u << order[k]))) continue;
++            RT("event ctx %d id %d err 0x%08X -> handler 0x%08X", i, order[k], (unsigned)err, h);
++            g_ps3_guest_caller(h, (uint64_t)(int64_t)i, (uint64_t)order[k],
++                               (uint64_t)(int64_t)(order[k] == RU_EV_ERROR ? err : 0), a, 0, 0, 0, 0);
++        }
++    }
++    busy = 0;
++}
++
++static uint16_t ready_events(rctx* c)
++{
++    uint16_t r = 0;
++    if (c->rq) r |= RU_POLL_READ;
++    if (c->state == RU_ST_ESTABLISHED && c->queued_bytes < RU_SNDBUF) r |= RU_POLL_WRITE;
++    if (c->state == RU_ST_ESTABLISHED && !c->unacked && !c->queued) r |= RU_POLL_FLUSH;
++    if (c->state == RU_ST_CLOSED) r |= RU_POLL_ERROR | RU_POLL_READ;
++    return r;
++}
++
++/* --------------------------------------------------------------- the API */
++
++#define GR(n)  ((uint32_t)ctx->gpr[n])
++#define GS(n)  ((int32_t)(uint32_t)ctx->gpr[n])
++#define RET(v) (ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)(v))
++
++static void h_Init(ppu_context* ctx)
++{
++    RT("Init(allocator=0x%08X)", GR(3));
++    if (s_ru_init) { RET(RU_ERR_ALREADY_INITIALIZED); return; }
++    RLOCK();
++    memset(s_rc, 0, sizeof(s_rc));
++    memset(s_rp, 0, sizeof(s_rp));
++    s_ru_init = 1;
++    RUNLOCK();
++    printf("[cellRudp] Init (online, over the P2P socket)\n");
++    RET(0);
++}
++
++static void h_End(ppu_context* ctx)
++{
++    RT("End()");
++    RLOCK();
++    for (int i = 1; i < RU_CTX_MAX; i++)
++        if (s_rc[i].in_use) {
++            if (s_rc[i].state == RU_ST_ESTABLISHED) send_pkt(&s_rc[i], T_FIN, 0, 0, NULL, 0);
++            free_ctx_data(&s_rc[i]);
++            s_rc[i].in_use = 0;
++        }
++    s_ru_init = 0;
++    RUNLOCK();
++    RET(0);
++}
++
++static void h_EnableInternalIOThread(ppu_context* ctx)
++{
++    RT("EnableInternalIOThread(stack=%u, prio=%u)", GR(3), GR(4));
++    start_thread();
++    RET(0);
++}
++
++static void h_SetEventHandler(ppu_context* ctx)
++{
++    RT("SetEventHandler(handler=0x%08X, arg=0x%08X)", GR(3), GR(4));
++    s_ev_handler = GR(3); s_ev_arg = GR(4);
++    RET(0);
++}
++
++static void h_CreateContext(ppu_context* ctx)
++{
++    uint32_t handler = GR(3), arg = GR(4), out = GR(5);
++    if (!s_ru_init) { RET(RU_ERR_NOT_INITIALIZED); return; }
++    if (!out) { RET(RU_ERR_INVALID_ARGUMENT); return; }
++    RLOCK();
++    int id = -1;
++    for (int i = 1; i < RU_CTX_MAX; i++) if (!s_rc[i].in_use) { id = i; break; }
++    if (id > 0) {
++        rctx* c = &s_rc[id];
++        free_ctx_data(c);
++        memset(c, 0, sizeof(*c));
++        c->in_use = 1; c->handler = handler; c->arg = arg; c->state = RU_ST_IDLE;
++        c->snd_next = c->snd_una = 1; c->rcv_next = 1;
++    }
++    RUNLOCK();
++    RT("CreateContext(handler=0x%08X, arg=0x%08X) -> %d", handler, arg, id);
++    if (id < 0) { RET(RU_ERR_TOO_MANY_CONTEXTS); return; }
++    vm_write32(out, (uint32_t)id);
++    start_thread();
++    RET(0);
++}
++
++static void h_SetOption(ppu_context* ctx)
++{
++    int32_t id = GS(3), opt = GS(4); uint32_t val = GR(5), len = GR(6);
++    uint32_t v = (val && len >= 4) ? vm_read32(val) : (val && len >= 1) ? vm_read8(val) : 0;
++    RT("SetOption(ctx=%d, opt=%d, len=%u) = %u", id, opt, len, v);
++    RLOCK();
++    rctx* c = ctx_of(id);
++    if (c && opt >= 0 && opt < RU_OPT_MAX) c->opt[opt] = v;
++    RUNLOCK();
++    RET(c ? 0 : RU_ERR_INVALID_CONTEXT_ID);
++}
++
++static void h_GetOption(ppu_context* ctx)
++{
++    int32_t id = GS(3), opt = GS(4); uint32_t val = GR(5), len = GR(6);
++    RLOCK();
++    rctx* c = ctx_of(id);
++    uint32_t v = (c && opt >= 0 && opt < RU_OPT_MAX) ? c->opt[opt] : 0;
++    if (c && opt == 1 && !v) v = RU_SEG;   /* MAX_PAYLOAD */
++    if (c && opt == 14) v = (uint32_t)c->err;   /* LAST_ERROR */
++    RUNLOCK();
++    RT("GetOption(ctx=%d, opt=%d, len=%u) -> %u", id, opt, len, v);
++    if (!c) { RET(RU_ERR_INVALID_CONTEXT_ID); return; }
++    if (val && len >= 4) vm_write32(val, v); else if (val && len >= 1) vm_write8(val, (uint8_t)v);
++    RET(0);
++}
++
++static void h_GetContextStatus(ppu_context* ctx)
++{
++    int32_t id = GS(3); uint32_t st = GR(4), size = GR(5);
++    deliver();
++    RLOCK();
++    rctx* c = ctx_of(id);
++    int state = c ? c->state : 0;
++    RUNLOCK();
++    if (!c) { RET(RU_ERR_INVALID_CONTEXT_ID); return; }
++    if (st && size) {
++        for (uint32_t i = 0; i + 4 <= size; i += 4) vm_write32(st + i, 0);
++        if (size >= 4) vm_write32(st, (uint32_t)state);
++    }
++    RET(0);
++}
++
++static void h_GetStatus(ppu_context* ctx)
++{
++    uint32_t st = GR(3), size = GR(4);
++    if (st) for (uint32_t i = 0; i + 4 <= size; i += 4) vm_write32(st + i, 0);
++    RET(0);
++}
++
++static void h_Bind(ppu_context* ctx)
++{
++    int32_t id = GS(3), soc = GS(4); uint16_t vport = (uint16_t)GR(5); uint8_t mux = (uint8_t)GR(6);
++    RLOCK();
++    rctx* c = ctx_of(id);
++    if (c) { c->soc = soc; c->vport = vport; }
++    RUNLOCK();
++    RT("Bind(ctx=%d, soc=%d, vport=%u, muxmode=%u)", id, soc, vport, mux);
++    RET(c ? 0 : RU_ERR_INVALID_CONTEXT_ID);
++}
++
++static void h_Initiate(ppu_context* ctx)
++{
++    int32_t id = GS(3); uint32_t to = GR(4), tolen = GR(5); int32_t flags = GS(6);
++    if (!to) { RET(RU_ERR_INVALID_ARGUMENT); return; }
++    const uint8_t* p = GUEST_PTR(to, const uint8_t*);
++    RLOCK();
++    rctx* c = ctx_of(id);
++    if (c && c->soc <= 0) { RUNLOCK(); RET(RU_ERR_NOT_BOUND); return; }
++    if (c) {
++        memcpy(c->peer_ip, p + 4, 4);
++        c->peer_port = get16(p + 2);
++        c->peer_vport = (tolen >= 10) ? get16(p + 8) : 0;
++        if (!c->peer_vport) c->peer_vport = c->vport;
++        c->state = RU_ST_SYN_SENT;
++        c->opened = c->syn_sent = c->last_heard = now_ms();
++        send_pkt(c, T_SYN, 0, 0, NULL, 0);
++    }
++    RUNLOCK();
++    RT("Initiate(ctx=%d, to=%u.%u.%u.%u:%u vport %u, flags=0x%X)", id, p[4], p[5], p[6], p[7],
++       get16(p + 2), tolen >= 10 ? get16(p + 8) : 0, flags);
++    RET(c ? 0 : RU_ERR_INVALID_CONTEXT_ID);
++}
++
++static void h_Terminate(ppu_context* ctx)
++{
++    int32_t id = GS(3);
++    RT("Terminate(ctx=%d)", id);
++    RLOCK();
++    rctx* c = ctx_of(id);
++    if (c) {
++        if (c->state == RU_ST_ESTABLISHED || c->state == RU_ST_SYN_SENT) send_pkt(c, T_FIN, 0, 0, NULL, 0);
++        free_ctx_data(c);
++        c->in_use = 0;
++    }
++    RUNLOCK();
++    RET(c ? 0 : RU_ERR_INVALID_CONTEXT_ID);
++}
++
++static void h_Read(ppu_context* ctx)
++{
++    int32_t id = GS(3); uint32_t data = GR(4), len = GR(5); uint8_t flags = (uint8_t)GR(6); uint32_t info = GR(7);
++    for (;;) {
++        deliver();
++        RLOCK();
++        rctx* c = ctx_of(id);
++        if (!c) { RUNLOCK(); RET(RU_ERR_INVALID_CONTEXT_ID); return; }
++        if (c->rq) {
++            uint32_t n = 0;
++            uint8_t* dst = GUEST_PTR(data, uint8_t*);
++            if (c->opt[RU_OPT_STREAM]) {
++                while (c->rq && n < len) {
++                    msg* m = c->rq;
++                    uint32_t k = m->len - m->off;
++                    if (k > len - n) k = len - n;
++                    vm_note_host_write(dst + n, k);
++                    memcpy(dst + n, m->data + m->off, k);
++                    n += k; m->off += k; c->rq_bytes -= k;
++                    if (m->off == m->len) { c->rq = m->next; if (!c->rq) c->rq_tail = NULL; free(m); }
++                }
++            } else {
++                msg* m = c->rq;
++                n = m->len < len ? m->len : len;
++                vm_note_host_write(dst, n);
++                memcpy(dst, m->data, n);
++                c->rq = m->next; if (!c->rq) c->rq_tail = NULL;
++                c->rq_bytes -= m->len;
++                free(m);
++            }
++            RUNLOCK();
++            if (info) vm_write32(info, 0);
++            RT("Read(ctx=%d, len=%u) -> %u", id, len, n);
++            RET((int32_t)n);
++            return;
++        }
++        int closed = c->state == RU_ST_CLOSED;
++        int32_t err = c->err;
++        int nb = c->opt[RU_OPT_NONBLOCK] || (flags & RU_MSG_DONTWAIT);
++        RUNLOCK();
++        if (closed) { RET(err ? err : 0); return; }
++        if (nb) { RET(RU_ERR_WOULDBLOCK); return; }
++        rsleep(1);
++    }
++}
++
++static void h_Write(ppu_context* ctx)
++{
++    int32_t id = GS(3); uint32_t data = GR(4), len = GR(5); uint8_t flags = (uint8_t)GR(6);
++    deliver();
++    RLOCK();
++    rctx* c = ctx_of(id);
++    if (!c) { RUNLOCK(); RET(RU_ERR_INVALID_CONTEXT_ID); return; }
++    if (c->state == RU_ST_CLOSED) { int32_t e = c->err ? c->err : (int32_t)RU_ERR_CONN_RESET; RUNLOCK(); RET(e); return; }
++    if (c->queued_bytes + len > RU_SNDBUF) { RUNLOCK(); RET(RU_ERR_WOULDBLOCK); return; }
++    const uint8_t* src = GUEST_PTR(data, const uint8_t*);
++    uint32_t off = 0;
++    do {
++        uint32_t k = len - off > RU_SEG ? RU_SEG : len - off;
++        seg* s = (seg*)malloc(sizeof(seg));
++        if (!s) break;
++        memset(s, 0, offsetof(seg, data));
++        s->len = (uint16_t)k;
++        memcpy(s->data, src + off, k);
++        off += k;
++        s->more = off < len;
++        if (c->queued_tail) c->queued_tail->next = s; else c->queued = s;
++        c->queued_tail = s;
++        c->queued_bytes += k;
++    } while (off < len);
++    pump_send(c, now_ms());
++    RUNLOCK();
++    RT("Write(ctx=%d, len=%u, flags=0x%X)", id, len, flags);
++    RET((int32_t)len);
++}
++
++static void h_GetSizeReadable(ppu_context* ctx)
++{
++    int32_t id = GS(3);
++    deliver();
++    RLOCK();
++    rctx* c = ctx_of(id);
++    int32_t n = !c ? (int32_t)RU_ERR_INVALID_CONTEXT_ID
++              : !c->rq ? 0
++              : c->opt[RU_OPT_STREAM] ? (int32_t)c->rq_bytes : (int32_t)(c->rq->len - c->rq->off);
++    RUNLOCK();
++    RET(n);
++}
++
++static void h_GetSizeWritable(ppu_context* ctx)
++{
++    int32_t id = GS(3);
++    RLOCK();
++    rctx* c = ctx_of(id);
++    int32_t n = !c ? (int32_t)RU_ERR_INVALID_CONTEXT_ID
++              : c->state != RU_ST_ESTABLISHED ? 0 : (int32_t)(RU_SNDBUF - c->queued_bytes);
++    RUNLOCK();
++    RET(n);
++}
++
++static void h_PollCreate(ppu_context* ctx)
++{
++    RLOCK();
++    int id = -1;
++    for (int i = 1; i < RU_POLL_MAX; i++) if (!s_rp[i].in_use) { id = i; break; }
++    if (id > 0) { memset(&s_rp[id], 0, sizeof(s_rp[id])); s_rp[id].in_use = 1; }
++    RUNLOCK();
++    RT("PollCreate(size=%u) -> %d", GR(3), id);
++    RET(id > 0 ? id : (int32_t)RU_ERR_MEMORY);
++}
++
++static void h_PollDestroy(ppu_context* ctx)
++{
++    int32_t id = GS(3);
++    RT("PollDestroy(%d)", id);
++    if (id < 1 || id >= RU_POLL_MAX || !s_rp[id].in_use) { RET(RU_ERR_INVALID_POLL_ID); return; }
++    s_rp[id].in_use = 0;
++    RET(0);
++}
++
++static void h_PollControl(ppu_context* ctx)
++{
++    int32_t id = GS(3), op = GS(4), cid = GS(5); uint16_t ev = (uint16_t)GR(6);
++    RT("PollControl(poll=%d, op=%d, ctx=%d, events=0x%X)", id, op, cid, ev);
++    if (id < 1 || id >= RU_POLL_MAX || !s_rp[id].in_use) { RET(RU_ERR_INVALID_POLL_ID); return; }
++    RLOCK();
++    rpoll* p = &s_rp[id];
++    int k = -1;
++    for (int i = 0; i < p->n; i++) if (p->e[i].ctx == cid) k = i;
++    int32_t r = 0;
++    if (op == 1 || op == 2) {            /* ADD, MODIFY */
++        if (k < 0 && p->n < RU_POLL_ENT) k = p->n++;
++        if (k >= 0) { p->e[k].ctx = cid; p->e[k].ev = ev; } else r = (int32_t)RU_ERR_MEMORY;
++    } else if (op == 3) {                /* REMOVE */
++        if (k >= 0) p->e[k] = p->e[--p->n];
++    } else r = (int32_t)RU_ERR_INVALID_ARGUMENT;
++    RUNLOCK();
++    RET(r);
++}
++
++static void h_PollWait(ppu_context* ctx)
++{
++    int32_t id = GS(3); uint32_t out = GR(4), max = GR(5); uint64_t tmo = ctx->gpr[6];
++    if (id < 1 || id >= RU_POLL_MAX || !s_rp[id].in_use) { RET(RU_ERR_INVALID_POLL_ID); return; }
++    uint64_t start = now_ms();
++    for (;;) {
++        deliver();
++        int n = 0;
++        RLOCK();
++        rpoll* p = &s_rp[id];
++        for (int i = 0; i < p->n && (uint32_t)n < max; i++) {
++            rctx* c = ctx_of(p->e[i].ctx);
++            uint16_t r = c ? (uint16_t)(ready_events(c) & (p->e[i].ev | RU_POLL_ERROR)) : RU_POLL_ERROR;
++            if (!r) continue;
++            vm_write32(out + 8u * n, (uint32_t)p->e[i].ctx);
++            vm_write16(out + 8u * n + 4, p->e[i].ev);
++            vm_write16(out + 8u * n + 6, r);
++            n++;
++        }
++        RUNLOCK();
++        if (n) { RET(n); return; }
++        /* Timeout in microseconds; 0 polls once. Anything past a day waits. */
++        if (tmo == 0) { RET(0); return; }
++        if (tmo < 86400ull * 1000000ull && now_ms() - start >= tmo / 1000) { RET(0); return; }
++        rsleep(1);
++    }
++}
++
++void rudp_host_register(void)
++{
++    static const struct { const char* name; void (*fn)(ppu_context*); } tab[] = {
++        { "cellRudpInit", h_Init },                     { "cellRudpEnd", h_End },
++        { "cellRudpEnableInternalIOThread", h_EnableInternalIOThread },
++        { "cellRudpSetEventHandler", h_SetEventHandler },
++        { "cellRudpCreateContext", h_CreateContext },   { "cellRudpSetOption", h_SetOption },
++        { "cellRudpGetOption", h_GetOption },           { "cellRudpGetContextStatus", h_GetContextStatus },
++        { "cellRudpGetStatus", h_GetStatus },           { "cellRudpBind", h_Bind },
++        { "cellRudpInitiate", h_Initiate },             { "cellRudpTerminate", h_Terminate },
++        { "cellRudpRead", h_Read },                     { "cellRudpWrite", h_Write },
++        { "cellRudpGetSizeReadable", h_GetSizeReadable }, { "cellRudpGetSizeWritable", h_GetSizeWritable },
++        { "cellRudpPollCreate", h_PollCreate },         { "cellRudpPollDestroy", h_PollDestroy },
++        { "cellRudpPollControl", h_PollControl },       { "cellRudpPollWait", h_PollWait },
++    };
++    for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
++        ps3_hle_register_ctx(ps3_compute_nid(tab[i].name), tab[i].name, tab[i].fn);
++    printf("[cellRudp] online: %u functions registered\n", (unsigned)(sizeof(tab) / sizeof(tab[0])));
++}
+diff --git a/libs/network/sceNpMatching2.c b/libs/network/sceNpMatching2.c
+index 6b2ee7fd..4acd9986 100644
+--- a/libs/network/sceNpMatching2.c
++++ b/libs/network/sceNpMatching2.c
+@@ -67,10 +67,12 @@ enum {
+     EV_CreateServerContext = 0x0009, EV_DeleteServerContext = 0x000A,
+     EV_CreateJoinRoom = 0x0101, EV_JoinRoom = 0x0102, EV_LeaveRoom = 0x0103,
+     EV_KickoutRoomMember = 0x0105, EV_SearchRoom = 0x0106, EV_SendRoomMessage = 0x0108,
+-    EV_SetRoomDataInternal = 0x0109, EV_SignalingGetPingInfo = 0x0E01,
++    EV_SetRoomDataInternal = 0x0109, EV_SetRoomMemberDataInternal = 0x010B,
++    EV_SignalingGetPingInfo = 0x0E01,
+ 
+     ROOM_EV_MemberJoined = 0x1101, ROOM_EV_MemberLeft = 0x1102, ROOM_EV_Kickedout = 0x1103,
+     ROOM_EV_RoomOwnerChanged = 0x1105, ROOM_EV_UpdatedRoomDataInternal = 0x1106,
++    ROOM_EV_UpdatedRoomMemberDataInternal = 0x1107,
+     ROOM_MSG_EV_Message = 0x2102,
+     SIG_EV_Dead = 0x5101, SIG_EV_Established = 0x5102,
+     CTX_EV_StartOver = 0x6F01, CTX_EV_Start = 0x6F02, CTX_EV_Stop = 0x6F03,
+@@ -364,6 +366,33 @@ static u32 rb_attrs(rb_t* r, const m2_attrs* s, u8 kind, u32* count)
+     return arr;
+ }
+ 
++/* Internal bin attrs as the SDK hands them out, 24 bytes each:
++ *   room   SceNpMatching2RoomBinAttrInternal       { u64 updateDate; u16 updateMemberId; u8 pad[2]; BinAttr data @12 }
++ *   member SceNpMatching2RoomMemberBinAttrInternal { u64 updateDate; BinAttr data @8 }
++ * Each is a BinAttr behind a header, not a bare 12-byte BinAttr. */
++static u32 rb_bins_internal(rb_t* r, const m2_attrs* s, int room, u16 by, u32* count)
++{
++    u32 n = 0;
++    for (int i = 0; i < s->n; i++) if (s->a[i].kind == 1) n++;
++    *count = n;
++    if (!n) return 0;
++    u32 arr = rb_alloc(r, n * 24, 8), k = 0;
++    for (int i = 0; i < s->n; i++) {
++        const m2_attr* a = &s->a[i];
++        if (a->kind != 1) continue;
++        u32 e = arr + k * 24, d = e + (room ? 12 : 8);
++        rb_64(r, e, now_usec());
++        if (room) rb_16(r, e + 8, by);
++        u32 data = rb_alloc(r, a->len ? a->len : 1, 4);
++        memcpy(r->b + data, a->bin, a->len);
++        rb_16(r, d, a->id);
++        rb_ptr(r, d + 4, data);
++        rb_32(r, d + 8, a->len);
++        k++;
++    }
++    return arr;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Room state from psnr messages
+  * -----------------------------------------------------------------------*/
+@@ -446,24 +475,26 @@ static void rb_userinfo(rb_t* r, u32 at, const char* online_id)
+     rb_ptr(r, at + 40, url);
+ }
+ 
+-/* SceNpMatching2RoomMemberDataInternal                                     88 bytes
+- *   0 next | 4 userInfo (44) | 48 joinDate u64 | 56 memberId u16 | 60 flagAttr
+- *   64 teamId | 68 roomGroup | 72 natType | 76 binAttrInternal | 80 num
++/* SceNpMatching2RoomMemberDataInternal                                     80 bytes
++ *   0 next | 4 userInfo (44) | 48 joinDate u64 | 56 memberId u16 | 58 teamId u8
++ *   60 roomGroup* | 64 natType u8 | 68 flagAttr | 72 binAttrInternal* | 76 num
++ * (RPCS3's layout. An earlier guess put flagAttr at 60 and the bins at 76:
++ * Castlevania HoD then never saw a member's "ready" bin attr.)
+  * Checked against Simpsons Arcade, which reads the NP ID at +4 and the member
+  * id at +56 to assign its transport channels. With joinDate ahead of
+  * userInfo (an earlier guess) it read the top of a pointer as the member id,
+  * matched no peer, and never sent a packet. */
+ static u32 rb_member(rb_t* r, const m2_room* room, const m2_member* m)
+ {
+-    u32 o = rb_alloc(r, 88, 8);
++    u32 o = rb_alloc(r, 80, 8);
+     rb_userinfo(r, o + 4, m->online_id);
+     rb_64(r, o + 48, m->joined);
+     rb_16(r, o + 56, m->id);
+-    rb_32(r, o + 60, m->id == room->owner ? MEMBER_FLAG_OWNER : 0);
+-    rb_8(r, o + 72, 2);   /* NAT type 2 */
+-    u32 n, arr = rb_attrs(r, &m->data, 1, &n);
+-    if (n) rb_ptr(r, o + 76, arr);
+-    rb_32(r, o + 80, n);
++    rb_8(r, o + 64, 2);   /* NAT type 2 */
++    rb_32(r, o + 68, m->id == room->owner ? MEMBER_FLAG_OWNER : 0);
++    u32 n, arr = rb_bins_internal(r, &m->data, 0, 0, &n);
++    if (n) rb_ptr(r, o + 72, arr);
++    rb_32(r, o + 76, n);
+     return o;
+ }
+ 
+@@ -489,7 +520,7 @@ static u32 rb_room_internal(rb_t* r, const m2_room* room)
+     if (first) rb_ptr(r, o + 36, first);
+     rb_32(r, o + 40, (u32)room->n);
+     rb_32(r, o + 60, room->flags);
+-    u32 n, arr = rb_attrs(r, &room->in_attrs, 1, &n);
++    u32 n, arr = rb_bins_internal(r, &room->in_attrs, 1, room->owner, &n);
+     if (n) rb_ptr(r, o + 64, arr);
+     rb_32(r, o + 68, n);
+     return o;
+@@ -624,10 +655,10 @@ static void internal_updated(m2_ctx* c, int flags_changed, u32 prev_flags, int b
+         rb_ptr(&img, o + 8, f + 4);
+     }
+     if (bins_changed) {
+-        u32 n, arr = rb_attrs(&img, &r->in_attrs, 1, &n);
++        u32 n, arr = rb_bins_internal(&img, &r->in_attrs, 1, r->owner, &n);
+         if (n) {
+             u32 pp = rb_alloc(&img, n * 4, 4);
+-            for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 12);
++            for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 24);
+             rb_ptr(&img, o + 28, pp);
+         }
+         rb_32(&img, o + 32, n);
+@@ -635,6 +666,28 @@ static void internal_updated(m2_ctx* c, int flags_changed, u32 prev_flags, int b
+     room_event(c, ROOM_EV_UpdatedRoomDataInternal, &img);
+ }
+ 
++/* SceNpMatching2RoomMemberDataInternalUpdateInfo { RoomMemberDataInternal* new;
++ *   FlagAttr* newFlagAttr; FlagAttr* prevFlagAttr; TeamId* newTeamId;
++ *   RoomMemberBinAttrInternal** newBins; u32 num }                       24 bytes */
++static void member_data_updated(m2_ctx* c, const m2_member* m)
++{
++    rb_t img = {0};
++    u32 o = rb_alloc(&img, 24, 8);
++    u32 mo = rb_member(&img, &c->room, m);
++    rb_ptr(&img, o, mo);
++    const u8* q = img.b + mo + 72;                  /* the member entry's bin array */
++    u32 arr = ((u32)q[0] << 24) | ((u32)q[1] << 16) | ((u32)q[2] << 8) | q[3];
++    u32 n = ((u32)q[4] << 24) | ((u32)q[5] << 16) | ((u32)q[6] << 8) | q[7];
++    if (n) {
++        u32 pp = rb_alloc(&img, n * 4, 4);
++        for (u32 i = 0; i < n; i++) rb_ptr(&img, pp + i * 4, arr + i * 24);
++        rb_ptr(&img, o + 16, pp);
++    }
++    rb_32(&img, o + 20, n);
++    printf("[sceNpMatching2] member %u data updated (%u bin attrs)\n", m->id, n);
++    room_event(c, ROOM_EV_UpdatedRoomMemberDataInternal, &img);
++}
++
+ static void on_push(const psnr_msg* m)
+ {
+     if (m->len < 8) return;
+@@ -686,6 +739,14 @@ static void on_push(const psnr_msg* m)
+         if (p + 3 + l > end) return;
+         u32 prev_flags = r->flags;
+         if (which == 0) { attrs_unpack(&r->ext, p + 3, l); return; }   /* external: no event */
++        if (which == 3) {                                               /* a member's own data */
++            if (p + 5 + l > end) return;
++            m2_member* mm = room_member(r, psnr_get16(p + 3 + l));
++            if (!mm) return;
++            attrs_unpack(&mm->data, p + 3, l);
++            member_data_updated(c, mm);
++            break;
++        }
+         if (which == 1) attrs_unpack(&r->in_attrs, p + 3, l);
+         if (which == 2 && l == 4) r->flags = psnr_get32(p + 3);
+         internal_updated(c, which == 2, prev_flags, which == 1);
+@@ -1366,6 +1427,124 @@ s32 sceNpMatching2SignalingGetPingInfo(u16 ctxId, u32 req, u32 opt, u32 reqId)
+     return answer_now(op_new(c, ctxId, EV_SignalingGetPingInfo, opt, reqId), 0, &img);
+ }
+ 
++/* ---------------------------------------------------------------------------
++ * Local room queries
++ * -----------------------------------------------------------------------*/
++
++static m2_room* room_of(u16 ctxId, u64 roomId)
++{
++    m2_ctx* c = ctx_get(ctxId);
++    return (c && c->room.in && c->room.id == roomId) ? &c->room : NULL;
++}
++
++/* Fills memberId[] and returns how many were written. Castlevania HoD polls
++ * this every frame once a team forms; an unregistered import answered 0
++ * ("nobody here"), so the host kept the joiner's slot blank and neither
++ * side ever sent its first packet. sortMethod 0 = join order, 1 = slot. */
++s32 sceNpMatching2GetRoomMemberIdListLocal(u16 ctxId, u64 roomId, s32 sortMethod,
++                                           u32 memberId, u32 memberIdNum)
++{
++    (void)sortMethod;
++    if (!ctx_get(ctxId)) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
++    m2_room* r = room_of(ctxId, roomId);
++    if (!r) return (s32)SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND;
++    u16 ids[MEMBER_MAX]; int n = 0;
++    for (int i = 0; i < r->n; i++) ids[n++] = r->m[i].id;
++    for (int i = 1; i < n; i++)                      /* member ids follow join order */
++        for (int k = i; k > 0 && ids[k] < ids[k - 1]; k--) { u16 t = ids[k]; ids[k] = ids[k - 1]; ids[k - 1] = t; }
++    if (!memberId || !memberIdNum) return n;
++    u32 w = 0;
++    for (; w < (u32)n && w < memberIdNum; w++) vm_write16(memberId + w * 2, ids[w]);
++    return (s32)w;
++}
++
++/* SceNpMatching2RoomSlotInfo { u64 roomId; u64 joinedSlotMask; u64 passwordSlotMask;
++ *   u16 publicSlotNum; u16 privateSlotNum; u16 openPublicSlotNum; u16 openPrivateSlotNum } */
++s32 sceNpMatching2GetRoomSlotInfoLocal(u16 ctxId, u64 roomId, u32 roomSlotInfo)
++{
++    if (!ctx_get(ctxId)) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
++    m2_room* r = room_of(ctxId, roomId);
++    if (!r) return (s32)SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND;
++    if (!roomSlotInfo) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    u64 joined = 0;
++    for (int i = 0; i < r->n; i++) if (r->m[i].id >= 1 && r->m[i].id <= 64) joined |= 1ull << (r->m[i].id - 1);
++    vm_write64(roomSlotInfo, r->id);
++    vm_write64(roomSlotInfo + 8, joined);
++    vm_write64(roomSlotInfo + 16, 0);
++    vm_write16(roomSlotInfo + 24, r->max);
++    vm_write16(roomSlotInfo + 26, 0);
++    vm_write16(roomSlotInfo + 28, (u16)(r->max > r->n ? r->max - r->n : 0));
++    vm_write16(roomSlotInfo + 30, 0);
++    return CELL_OK;
++}
++
++/* Same codes and union as sceNpSignalingGetConnectionInfo. */
++s32 sceNpMatching2SignalingGetConnectionInfo(u16 ctxId, u64 roomId, u16 memberId,
++                                             s32 code, u32 info)
++{
++    if (!ctx_get(ctxId)) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;
++    m2_room* r = room_of(ctxId, roomId);
++    m2_member* m = r ? room_member(r, memberId) : NULL;
++    if (!m) return (s32)SCE_NP_MATCHING2_ERROR_ROOM_MEMBER_NOT_FOUND;
++    if (!info) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    switch (code) {
++    case SCE_NP_SIGNALING_CONN_INFO_RTT:         vm_write32(info, 30000); break;
++    case SCE_NP_SIGNALING_CONN_INFO_BANDWIDTH:   vm_write32(info, 10000000); break;
++    case SCE_NP_SIGNALING_CONN_INFO_PACKET_LOSS: vm_write32(info, 0); break;
++    case SCE_NP_SIGNALING_CONN_INFO_PEER_NPID:
++        for (u32 o = 0; o < 36; o++) vm_write8(info + o, 0);
++        for (u32 o = 0; o < 16 && m->online_id[o]; o++) vm_write8(info + o, (u8)m->online_id[o]);
++        break;
++    case SCE_NP_SIGNALING_CONN_INFO_PEER_ADDRESS:
++    case SCE_NP_SIGNALING_CONN_INFO_MAPPED_ADDRESS:
++        memcpy(vm_ptr8(info), m->ip, 4);
++        vm_write16(info + 4, m->port);
++        vm_write16(info + 6, 0);
++        break;
++    default: return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    }
++    return CELL_OK;
++}
++
++s32 sceNpMatching2ClearEventData(u16 ctxId, u32 eventKey)
++{
++    (void)ctxId;
++    LOCK();
++    int slot = (int)(eventKey % EVENT_RING);
++    if (s_events[slot].key == eventKey) { rb_free(&s_events[slot].img); s_events[slot].key = 0; }
++    UNLOCK();
++    return CELL_OK;
++}
++
++/* SceNpMatching2SetRoomMemberDataInternalRequest { u64 roomId; u16 memberId; u8 teamId;
++ *   u8 pad[5]; u32 flagFilter; u32 flagAttr; u32 binAttr*; u32 binAttrNum }
++ * Relayed through psnr (SET_ROOM_DATA which 3) to the other members. */
++s32 sceNpMatching2SetRoomMemberDataInternal(u16 ctxId, u32 req, u32 opt, u32 reqId)
++{
++    REQUIRE_STARTED(c, ctxId);
++    if (!req || !c->room.in) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    u16 who = vm_read16(req + 8);
++    if (!who) who = c->room.me;
++    m2_member* m = room_member(&c->room, who);
++    u32 bins = vm_read32(req + 24), nbins = vm_read32(req + 28);
++    if (!m) return (s32)SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT;
++    attrs_read_bin(&m->data, bins, nbins);
++    printf("[sceNpMatching2] SetRoomMemberDataInternal(member %u, %u bin attrs)\n", who, nbins);
++    u8* body = (u8*)malloc(ATTR_MAX * (BIN_MAX + 8) + 16);
++    u8* p = psnr_put64(body, c->room.id);
++    *p++ = 3;
++    u32 l = attrs_pack(&m->data, p + 2); psnr_put16(p, (u16)l); p += 2 + l;
++    /* A psnr without member data answers BAD_REQUEST; the title still gets
++     * success, so an older server only loses the relay. */
++    np_psnr_request(PSNR_SET_ROOM_DATA, body, (u32)(p - body), NULL, NULL);
++    free(body);
++    s32 r = answer_now(op_new(c, ctxId, EV_SetRoomMemberDataInternal, opt, reqId), 0, NULL);
++    /* The member who changed gets the room event too: Castlevania HoD draws
++     * its own "ready" mark from it, not from the request it just made. */
++    member_data_updated(c, m);
++    return r;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Lobbies and the old stub's names: not served
+  * -----------------------------------------------------------------------*/
+diff --git a/libs/network/sceNpMatching2.h b/libs/network/sceNpMatching2.h
+index ae115bb1..1efa569a 100644
+--- a/libs/network/sceNpMatching2.h
++++ b/libs/network/sceNpMatching2.h
+@@ -26,6 +26,8 @@ extern "C" {
+ #define SCE_NP_MATCHING2_ERROR_NOT_CONNECTED         0x80022C06
+ #define SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND     0x80022C07
+ #define SCE_NP_MATCHING2_ERROR_EVENT_DATA_NOT_FOUND  0x80022C08
++#define SCE_NP_MATCHING2_ERROR_ROOM_NOT_FOUND        0x80022325   /* RPCS3 values */
++#define SCE_NP_MATCHING2_ERROR_ROOM_MEMBER_NOT_FOUND 0x80022326
+ 
+ /* Server-side errors delivered in callbacks. */
+ #define SCE_NP_MATCHING2_SERVER_ERROR_BAD_REQUEST    0x80022B01
+diff --git a/libs/network/sysNet.c b/libs/network/sysNet.c
+index c150775b..4246ee3a 100644
+--- a/libs/network/sysNet.c
++++ b/libs/network/sysNet.c
+@@ -687,6 +687,56 @@ int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
+     return n;
+ }
+ 
++/* For cellRudp, which runs its own I/O on the title's P2P datagram socket
++ * from a host thread: the same psnr relay on the way out and the same psnr
++ * filter on the way in as sendto/recvfrom, with host buffers. */
++int net_p2p_host_send(int32_t s, const void* buf, uint32_t len, const uint8_t ip[4], uint16_t port)
++{
++    struct sockaddr_in a;
++    if (!valid_socket(s)) return -1;
++    if (s_sockets[s].p2p && np_psnr_p2p_route(buf, len, ip, port)) return (int)len;
++    memset(&a, 0, sizeof(a));
++    a.sin_family = AF_INET;
++    memcpy(&a.sin_addr, ip, 4);
++    a.sin_port = htons(port);
++    int n = sendto(s_sockets[s].host_fd, (const char*)buf, (int)len, PS3_NET_HOST_SEND_FLAGS,
++                   (struct sockaddr*)&a, sizeof(a));
++    if (net_trace()) trace("rudp-sendto", s, n, &a);
++    return n == HOST_SOCKET_ERROR ? -1 : n;
++}
++
++/* One datagram for the title within timeout_ms: its length, 0 if none came
++ * (or only psnr's own), -1 if the socket is gone or failed. */
++int net_p2p_host_recv(int32_t s, void* buf, uint32_t cap, uint8_t ip[4], uint16_t* port, int timeout_ms)
++{
++    if (!valid_socket(s)) return -1;
++    host_pollfd p;
++    p.fd = s_sockets[s].host_fd;
++    p.events = POLLIN;
++    p.revents = 0;
++    if (host_poll(&p, 1, timeout_ms) <= 0) return 0;
++    struct sockaddr_in a;
++    socklen_t alen = sizeof(a);
++    memset(&a, 0, sizeof(a));
++    int n = recvfrom(s_sockets[s].host_fd, (char*)buf, (int)cap, 0, (struct sockaddr*)&a, &alen);
++    if (n == HOST_SOCKET_ERROR) {
++#ifdef _WIN32
++        /* A peer that went away answers with ICMP port unreachable, which
++         * Winsock reports on the next recvfrom: not the socket's failure. */
++        if (WSAGetLastError() == WSAECONNRESET) return 0;
++#endif
++        return -1;
++    }
++    if (n <= 0) return 0;
++    uint32_t un = (uint32_t)n;
++    uint16_t pt = ntohs(a.sin_port);
++    if (s_sockets[s].p2p && np_psnr_p2p_filter(buf, &un, (uint8_t*)&a.sin_addr, &pt)) return 0;
++    if (net_trace()) trace("rudp-recvfrom", s, (int)un, &a);
++    memcpy(ip, &a.sin_addr, 4);
++    *port = pt;
++    return (int)un;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Socket options
+  * -----------------------------------------------------------------------*/
+diff --git a/libs/network/tests/test_np_matching2.c b/libs/network/tests/test_np_matching2.c
+index 72f37cd1..a334b503 100644
+--- a/libs/network/tests/test_np_matching2.c
++++ b/libs/network/tests/test_np_matching2.c
+@@ -149,9 +149,9 @@ int main(void)
+     assert(mem && vm_read32(rd + 44) == mem && vm_read32(rd + 48) == mem);   /* me, owner */
+     assert(vm_read16(mem + 56) == 1);              /* memberId */
+     assert(!memcmp(vm_base + mem + 4, "homer", 5));  /* userInfo.npId */
+-    assert(vm_read32(mem + 60) == MEMBER_FLAG_OWNER);
+-    assert(vm_read32(mem + 80) == 1);              /* the member's bin attr came back */
+-    u32 ba = vm_read32(mem + 76);
++    assert(vm_read32(mem + 68) == MEMBER_FLAG_OWNER);
++    assert(vm_read32(mem + 76) == 1);              /* the member's bin attr came back */
++    u32 ba = vm_read32(mem + 72) + 8;              /* RoomMemberBinAttrInternal: u64 updateDate, then the BinAttr */
+     assert(vm_read16(ba) == 0x59 && vm_read32(ba + 8) == 3 && !memcmp(vm_base + vm_read32(ba + 4), "abc", 3));
+ 
+     /* A second member arrives: a room event, then signaling says it's reachable. */
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 index 4929d89c..af846a98 100644
 --- a/libs/video/cellGcmSys.c
@@ -394,7 +1628,7 @@ index 246ca166..c0a50c10 100644
      /* Color mask — bits: [0] B, [8] G, [16] R, [24] A */
      u32 color_mask;
 diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
-index 90238150..5e64891d 100644
+index 90238150..3a3b7547 100644
 --- a/libs/video/rsx_d3d12_backend.c
 +++ b/libs/video/rsx_d3d12_backend.c
 @@ -49,6 +49,7 @@
@@ -704,7 +1938,7 @@ index 90238150..5e64891d 100644
  
                  bb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
                  bb[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-@@ -4317,11 +4435,117 @@ static u32 s_last_drawn_off  = 0;
+@@ -4317,11 +4435,181 @@ static u32 s_last_drawn_off  = 0;
  
  void rsx_d3d12_composite_from_offscreen(u32 raw_off) { s_composite_src = raw_off; }
  
@@ -723,11 +1957,71 @@ index 90238150..5e64891d 100644
 + * linear filter also resolves its horizontal 2x samples. */
 +static ID3D12PipelineState* s_blit_pso;
 +static int s_blit_pso_failed;
++/* The same blit with nearest-pixel sampling, for a backbuffer an exact whole
++ * multiple of the RT (1920x1080 shown at 3840x2160): every source pixel
++ * becomes a sharp 2x2 block instead of a blur. Its own root signature: the
++ * basic one's layout with a point s0. */
++static ID3D12PipelineState* s_blit_pso_point;
++static ID3D12RootSignature* s_blit_rs_point;
++static int s_blit_point_failed;
++
++static ID3D12RootSignature* blit_root_sig_point(void)
++{
++    if (s_blit_rs_point) return s_blit_rs_point;
++    D3D12_DESCRIPTOR_RANGE srv_range = {0};
++    srv_range.RangeType          = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++    srv_range.NumDescriptors     = 1;
++    srv_range.BaseShaderRegister = 0;
++    srv_range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
++    D3D12_ROOT_PARAMETER rp[2] = {0};
++    rp[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    rp[0].Constants.Num32BitValues = 16;
++    rp[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_VERTEX;
++    rp[1].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    rp[1].DescriptorTable.NumDescriptorRanges = 1;
++    rp[1].DescriptorTable.pDescriptorRanges   = &srv_range;
++    rp[1].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
++    D3D12_STATIC_SAMPLER_DESC samp = {0};
++    samp.Filter           = D3D12_FILTER_MIN_MAG_MIP_POINT;
++    samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    samp.MaxLOD           = D3D12_FLOAT32_MAX;
++    samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    D3D12_ROOT_SIGNATURE_DESC rd = {0};
++    rd.NumParameters     = 2;
++    rd.pParameters       = rp;
++    rd.NumStaticSamplers = 1;
++    rd.pStaticSamplers   = &samp;
++    rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
++    ID3DBlob *sig = NULL, *err = NULL;
++    if (SUCCEEDED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
++        s_d3d.device->lpVtbl->CreateRootSignature(s_d3d.device, 0, sig->lpVtbl->GetBufferPointer(sig),
++            sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&s_blit_rs_point);
++        sig->lpVtbl->Release(sig);
++    }
++    if (err) err->lpVtbl->Release(err);
++    return s_blit_rs_point;
++}
++
++static int blit_pso_build(ID3D12RootSignature* rs, ID3D12PipelineState** out, int* failed);
 +
 +static int blit_pso_ready(void)
 +{
 +    if (s_blit_pso) return 1;
 +    if (s_blit_pso_failed || !s_d3d.root_signature) return 0;
++    return blit_pso_build(s_d3d.root_signature, &s_blit_pso, &s_blit_pso_failed);
++}
++
++static int blit_pso_point_ready(void)
++{
++    if (s_blit_pso_point) return 1;
++    if (s_blit_point_failed) return 0;
++    ID3D12RootSignature* rs = blit_root_sig_point();
++    if (!rs) { s_blit_point_failed = 1; return 0; }
++    return blit_pso_build(rs, &s_blit_pso_point, &s_blit_point_failed);
++}
++
++static int blit_pso_build(ID3D12RootSignature* rs, ID3D12PipelineState** out, int* failed)
++{
 +    static const char vs_src[] =
 +        "struct VO { float4 pos:SV_POSITION; float4 col:COLOR; float2 uv:TEXCOORD; };\n"
 +        "VO main(uint id:SV_VertexID) {\n"
@@ -748,11 +2042,11 @@ index 90238150..5e64891d 100644
 +                err ? (const char*)err->lpVtbl->GetBufferPointer(err) : "?");
 +        if (err) err->lpVtbl->Release(err);
 +        if (vb) vb->lpVtbl->Release(vb);
-+        s_blit_pso_failed = 1;
++        *failed = 1;
 +        return 0;
 +    }
 +    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
-+    pd.pRootSignature = s_d3d.root_signature;
++    pd.pRootSignature = rs;
 +    pd.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
 +    pd.VS.BytecodeLength  = vb->lpVtbl->GetBufferSize(vb);
 +    pd.PS.pShaderBytecode = pb->lpVtbl->GetBufferPointer(pb);
@@ -767,13 +2061,13 @@ index 90238150..5e64891d 100644
 +    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 +    pd.SampleDesc.Count = 1;
 +    hr = s_d3d.device->lpVtbl->CreateGraphicsPipelineState(
-+        s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)&s_blit_pso);
++        s_d3d.device, &pd, &IID_ID3D12PipelineState, (void**)out);
 +    vb->lpVtbl->Release(vb);
 +    pb->lpVtbl->Release(pb);
 +    if (FAILED(hr)) {
 +        fprintf(stderr, "[COMPOSITE] blit PSO creation failed (0x%08lX)\n", (unsigned long)hr);
-+        s_blit_pso = NULL;
-+        s_blit_pso_failed = 1;
++        *out = NULL;
++        *failed = 1;
 +        return 0;
 +    }
 +    return 1;
@@ -797,17 +2091,21 @@ index 90238150..5e64891d 100644
 +    D3D12_RECT sc = {0, 0, (LONG)s_d3d.width, (LONG)s_d3d.height};
 +    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
 +    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
-+    cl->lpVtbl->SetGraphicsRootSignature(cl, s_d3d.root_signature);
++    /* An exact whole multiple (2x, 3x) is drawn sharp, anything else smooth. */
++    int sharp = r->w && r->h && s_d3d.width >= 2 * r->w && s_d3d.width % r->w == 0 &&
++                s_d3d.height % r->h == 0 && s_d3d.width / r->w == s_d3d.height / r->h &&
++                blit_pso_point_ready();
++    cl->lpVtbl->SetGraphicsRootSignature(cl, sharp ? s_blit_rs_point : s_d3d.root_signature);
 +    cl->lpVtbl->SetDescriptorHeaps(cl, 1, &s_d3d.srv_heap);
 +    cl->lpVtbl->SetGraphicsRootDescriptorTable(cl, 1, srv);
-+    cl->lpVtbl->SetPipelineState(cl, s_blit_pso);
++    cl->lpVtbl->SetPipelineState(cl, sharp ? s_blit_pso_point : s_blit_pso);
 +    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 +    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
 +
 +    { static int n = 0;
 +      if (PS3_LOG_FIRST(n, 3))
-+          fprintf(stderr, "[COMPOSITE] RT 0x%08X %ux%u -> backbuffer %ux%u (scaled)%c",
-+                  r->off, r->w, r->h, s_d3d.width, s_d3d.height, 10); }
++          fprintf(stderr, "[COMPOSITE] RT 0x%08X %ux%u -> backbuffer %ux%u (scaled, %s)%c",
++                  r->off, r->w, r->h, s_d3d.width, s_d3d.height, sharp ? "sharp" : "smooth", 10); }
 +}
 +
  static void composite_present(u32 fi)
@@ -823,7 +2121,7 @@ index 90238150..5e64891d 100644
      /* want == 2 means "whatever this frame's draws targeted" -- the one thing
       * guaranteed to hold geometry, and immune to the offset collision above. */
      int i;
-@@ -4329,6 +4553,10 @@ static void composite_present(u32 fi)
+@@ -4329,6 +4617,10 @@ static void composite_present(u32 fi)
      else            { i = off_rt_find(want); }
      if (i < 0 || !s_d3d.off_rt[i].res) return;
      OffRT* r = &s_d3d.off_rt[i];
@@ -834,7 +2132,7 @@ index 90238150..5e64891d 100644
      /* Same-format copy only; a half-float source would need a converting draw. */
      if (r->dxgi != DXGI_FORMAT_R8G8B8A8_UNORM) {
          static int w1 = 0;
-@@ -4351,13 +4579,13 @@ static void composite_present(u32 fi)
+@@ -4351,13 +4643,13 @@ static void composite_present(u32 fi)
      b[0].Transition.StateBefore = r->st;
      b[0].Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
      b[1] = b[0];
@@ -850,7 +2148,7 @@ index 90238150..5e64891d 100644
      dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = 0;
      sl.pResource = r->res;
      sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = 0;
-@@ -4421,14 +4649,14 @@ static void guest_fb_present(u32 fi)
+@@ -4421,14 +4713,14 @@ static void guest_fb_present(u32 fi)
  
      D3D12_RESOURCE_BARRIER gb = {0};
      gb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -867,7 +2165,7 @@ index 90238150..5e64891d 100644
      dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = 0;
      sl.pResource = up; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
      sl.PlacedFootprint.Offset = 0;
-@@ -4522,14 +4750,14 @@ static void scanout_auto_present(u32 fi)
+@@ -4522,14 +4814,14 @@ static void scanout_auto_present(u32 fi)
  
      D3D12_RESOURCE_BARRIER gb = {0};
      gb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -884,7 +2182,7 @@ index 90238150..5e64891d 100644
      dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = 0;
      sl.pResource = up; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
      sl.PlacedFootprint.Offset = 0;
-@@ -4994,9 +5222,15 @@ static void render_frame(void)
+@@ -4994,9 +5286,15 @@ static void render_frame(void)
                      continue;
                  }
              }
@@ -902,7 +2200,7 @@ index 90238150..5e64891d 100644
                  static int en = -1;
                  if (en < 0) { const char* e = getenv("SCREEN_AS_TEX"); en = e ? atoi(e) : 1; }
                  if (en) {
-@@ -5032,20 +5266,33 @@ static void render_frame(void)
+@@ -5032,20 +5330,33 @@ static void render_frame(void)
                  }
              }
              if (dr->tex[_u].set) {
@@ -941,7 +2239,7 @@ index 90238150..5e64891d 100644
                      double _tt = perf_on() ? perf_now() : 0.0;
                      int _cube = dr->tex[_u].cube && (dr_cube_mask(dr) & (1u << _u));
                      int ts = vp_upload_tex_slot(dr->tex[_u].off, dr->tex[_u].w,
-@@ -5097,7 +5344,7 @@ static void render_frame(void)
+@@ -5097,7 +5408,7 @@ static void render_frame(void)
      /* Transition render target to RENDER_TARGET state */
      D3D12_RESOURCE_BARRIER barrier = {0};
      barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -950,7 +2248,7 @@ index 90238150..5e64891d 100644
      barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
      barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
      barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-@@ -5106,7 +5353,7 @@ static void render_frame(void)
+@@ -5106,7 +5417,7 @@ static void render_frame(void)
      /* Get RTV handle for current frame */
      D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle;
      s_d3d.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(s_d3d.rtv_heap, &rtv_handle);
@@ -959,7 +2257,7 @@ index 90238150..5e64891d 100644
  
      /* Get DSV handle (single depth buffer shared across frames) */
      D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle;
-@@ -5845,7 +6092,7 @@ skip_dump_consider: ;
+@@ -5845,7 +6156,7 @@ skip_dump_consider: ;
          dst.PlacedFootprint.Footprint.Height   = s_d3d.height;
          dst.PlacedFootprint.Footprint.Depth    = 1;
          dst.PlacedFootprint.Footprint.RowPitch = s_d3d.readback_pitch;
@@ -968,7 +2266,7 @@ index 90238150..5e64891d 100644
          src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
          src.SubresourceIndex = 0;
          s_d3d.cmd_list->lpVtbl->CopyTextureRegion(s_d3d.cmd_list, &dst, 0, 0, 0, &src, NULL);
-@@ -6017,12 +6264,44 @@ skip_dump_consider: ;
+@@ -6017,12 +6328,44 @@ skip_dump_consider: ;
              }
          }
        } }
@@ -1014,7 +2312,7 @@ index 90238150..5e64891d 100644
          else
              s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, 0,
                                                s_d3d.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-@@ -6114,7 +6393,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
+@@ -6114,7 +6457,7 @@ static void d3d12_present(void* ud, u32 buffer_id)
       * it would strobe the bare backbuffer clear. Keep accumulating -- the
       * composite draw that targets the display presents the whole chain, in
       * order, in one command list. Empty batches still present (boot/idle). */
@@ -1023,7 +2321,7 @@ index 90238150..5e64891d 100644
      for (u32 _i = 0; _i < s_d3d.draw_count && _i < MAX_DRAWS; _i++)
          if (!s_d3d.draws[_i].is_clear && s_d3d.draws[_i].rt_off == 0) {
              flip_has_display = 1;
-@@ -6267,7 +6546,11 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
+@@ -6267,7 +6610,11 @@ static void d3d12_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil)
          if (blink_dbg())
              printf("[CLEAR] presenting %u accumulated draws at frame boundary\n",
                     s_d3d.draw_count);
@@ -1035,7 +2333,7 @@ index 90238150..5e64891d 100644
          s_clear_presents++;
          s_last_clear_presented_flip = s_last_clear_boundary_flip;
      }
-@@ -6720,6 +7003,25 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
+@@ -6720,6 +7067,25 @@ static u32 upload_quads_vp(const rsx_state* state, u32 first, u32 count)
                      c[k][0].v[0],c[k][0].v[1],c[k][0].v[2],c[k][0].v[3],
                      c[k][8].v[0],c[k][8].v[1]);
                fclose(f); } } }
@@ -1061,7 +2359,7 @@ index 90238150..5e64891d 100644
      }
      s_d3d.vp_vb_offset += o * VP_VERT_STRIDE;
      return o;
-@@ -6761,11 +7063,16 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
+@@ -6761,11 +7127,16 @@ static u32 upload_tris_vp(const rsx_state* state, u32 first, u32 count)
      { static const char* dv = (const char*)1; static u32 want = 0; static int n = 0;
        if (dv == (const char*)1) { dv = getenv("RSX_DBG_VTX");
                                    want = dv ? (u32)strtoul(dv, NULL, 16) : 0; }
@@ -1082,7 +2380,7 @@ index 90238150..5e64891d 100644
          { int lo = -1, hi = -1, nz = 0;
            for (int r = 0; r < RSX_MAX_VERTEX_CONSTANTS; r++) {
                const float* m = state->vertex_constants[r];
-@@ -7272,8 +7579,24 @@ static u32 upload_quad_strip_vp_indexed(const rsx_state* state, u32 first, u32 c
+@@ -7272,8 +7643,24 @@ static u32 upload_quad_strip_vp_indexed(const rsx_state* state, u32 first, u32 c
      return o;
  }
  
@@ -1107,7 +2405,7 @@ index 90238150..5e64891d 100644
      /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
       * carries no draw batches" can be checked against "the backend is told
       * to draw" in the same run. */
-@@ -7286,7 +7609,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+@@ -7286,7 +7673,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
      /* Log the first 20 calls in detail, then every 1000th to show liveness
       * without flooding. */
      static u64 s_total = 0;
@@ -1116,7 +2414,7 @@ index 90238150..5e64891d 100644
          printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
                 (unsigned long long)s_total, primitive, first, count);
      }
-@@ -7541,6 +7864,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
+@@ -7541,6 +7928,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
  
  static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
  {
@@ -1124,7 +2422,7 @@ index 90238150..5e64891d 100644
      /* RSX_LIVE_FEED_DBG=1: pair with the [feed] method counts so "the FIFO
       * carries no draw batches" can be checked against "the backend is told
       * to draw" in the same run. */
-@@ -7779,7 +8103,12 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+@@ -7779,7 +8167,12 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
            * decodes: X16 (God of War: Ascension's 256x256 font atlas -- without
            * it every glyph drew as a solid quad), Y16_X16, X32_FLOAT and
            * Y16_X16_FLOAT (its post-process intermediates). */
@@ -1138,7 +2436,7 @@ index 90238150..5e64891d 100644
          /* TEX_RESOLVE_AUTO=1: resolve through the page tables (local-page map
           * then IO table) instead of trusting the format's location bits. A
           * texture the guest built in main memory but tagged local resolves to
-@@ -7840,6 +8169,18 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
+@@ -7840,6 +8233,18 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                          unit, (tex->format >> 8) & 0xFFu, width, height,
                          (tex->format>>16)&0xFFFFu, (tex->format&4)?1:0, offset, 10); } }
          s_d3d.cur_texs[unit].set = 1;
@@ -1157,7 +2455,7 @@ index 90238150..5e64891d 100644
      }
      if (base_fmt == 0x81 /* B8 */) {
          s_d3d.tex_src_offset = cellGcmResolveLocated((tex->format & 3) == 1, offset);
-@@ -8035,6 +8376,8 @@ void rsx_d3d12_backend_shutdown(void)
+@@ -8035,6 +8440,8 @@ void rsx_d3d12_backend_shutdown(void)
      if (s_d3d.tex_ring) s_d3d.tex_ring->lpVtbl->Release(s_d3d.tex_ring);
      for (u32 i = 0; i < FRAME_COUNT; i++) {
          if (s_d3d.cmd_allocators[i]) s_d3d.cmd_allocators[i]->lpVtbl->Release(s_d3d.cmd_allocators[i]);
@@ -1166,7 +2464,7 @@ index 90238150..5e64891d 100644
          if (s_d3d.render_targets[i]) s_d3d.render_targets[i]->lpVtbl->Release(s_d3d.render_targets[i]);
      }
      if (s_d3d.rtv_heap) s_d3d.rtv_heap->lpVtbl->Release(s_d3d.rtv_heap);
-@@ -8080,6 +8423,23 @@ void rsx_d3d12_backend_present(void)
+@@ -8080,6 +8487,23 @@ void rsx_d3d12_backend_present(void)
              return;
      }
  
@@ -1329,6 +2627,30 @@ index 341b7105..d66db8ea 100644
  #define PPU_HASH_SIZE (1u << PPU_HASH_BITS)
  #define PPU_HASH_MASK (PPU_HASH_SIZE - 1)
  
+diff --git a/runtime/ppu/ppu_sysprx.cpp b/runtime/ppu/ppu_sysprx.cpp
+index 01ff75c8..282649d7 100644
+--- a/runtime/ppu/ppu_sysprx.cpp
++++ b/runtime/ppu/ppu_sysprx.cpp
+@@ -651,6 +651,7 @@ static void hle_cellGcmInitBody(ppu_context* ctx)
+  * _sys_net_errno_loc returns a POINTER the game dereferences. */
+ #define SYS_NET_EWOULDBLOCK_V 35
+ extern "C" void ps3_net_host_register(unsigned int (*guest_alloc)(unsigned int, unsigned int));
++extern "C" void rudp_host_register(void);       /* libs/network/cellRudp.c */
+ extern "C" void np_score_register_ctx(void);   /* libs/network/sceNpScore.c */
+ extern "C" void cellSpurs_register_ctx_handlers(void); /* libs/spurs/cellSpurs.c */
+ extern "C" void cellSaveData_register_ctx_handlers(void); /* libs/system/cellSaveData.c */
+@@ -981,7 +982,10 @@ extern "C" void ppu_sysprx_register(void)
+     /* PS3_NET_ONLINE: real host sockets (libs/network/sysNet.c). Registered
+      * first because the first registration of a NID wins, so these shadow the
+      * offline model below; without the variable nothing changes. */
+-    if (getenv("PS3_NET_ONLINE")) ps3_net_host_register(gcm_guest_alloc);
++    if (getenv("PS3_NET_ONLINE")) {
++        ps3_net_host_register(gcm_guest_alloc);
++        rudp_host_register();   /* reliable UDP over the P2P socket */
++    }
+     /* sceNpScore ranking calls take up to 15 arguments: the ones past r10
+      * come off the stack, so they need the full context. */
+     np_score_register_ctx();
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
 index 623f285b..6dc0c49e 100644
 --- a/runtime/spu/spu_channels.c

@@ -8,6 +8,7 @@
  *
  *   mem <hex ea> [len]     hexdump guest memory (len default 64, max 64 KB)
  *   dump <hex ea> <len> <host path>   write guest memory to a host file
+ *   press <buttons> [ms]   hold buttons on port 0; press2: on port 1 (player 2)
  *
  * Reads only. Guest memory is read through vm_base without locking, so a
  * dump of a region being written can tear; that is fine for inspection.
@@ -41,7 +42,8 @@ static void debug_answer(const char* cmd)
         if (f && vm_base) { fwrite(vm_base + ea, 1, len, f); fclose(f);
                             fprintf(o, "> %s\nwrote %u bytes from 0x%08X to %s\n", cmd, len, ea, host); }
         else fprintf(o, "> %s\ncannot write %s\n", cmd, host);
-    } else if (strncmp(cmd, "press ", 6) == 0 || strncmp(cmd, "hold ", 5) == 0) {
+    } else if (strncmp(cmd, "press ", 6) == 0 || strncmp(cmd, "hold ", 5) == 0 ||
+               strncmp(cmd, "press2 ", 7) == 0) {
         /* press <buttons> [ms]: hold controller buttons on port 0 for ms
          * (default 150), e.g. "press cross", "press down 100", "press right+cross 600".
          * Names: up down left right cross circle square triangle l1 r1 l2 r2 l3 r3 start select. */
@@ -55,13 +57,16 @@ static void debug_answer(const char* cmd)
         for (char* t = strtok(list, "+"); t; t = strtok(NULL, "+"))
             for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++)
                 if (strcmp(t, names[i].n) == 0) mask |= names[i].b;
-        extern volatile unsigned int g_pad_inject_buttons;   /* libs/input/cellPad.c */
+        extern volatile unsigned int g_pad_inject_buttons;      /* libs/input/cellPad.c */
+        extern volatile unsigned int g_pad_inject_buttons_p2;   /* press2: port 1, player 2 */
+        volatile unsigned int* target = strncmp(cmd, "press2 ", 7) == 0 ? &g_pad_inject_buttons_p2
+                                                                       : &g_pad_inject_buttons;
         if (ms > 10000) ms = 10000;
-        g_pad_inject_buttons = mask;
+        *target = mask;
 #ifdef _WIN32
         Sleep(ms);
 #endif
-        g_pad_inject_buttons = 0;
+        *target = 0;
         fprintf(o, "> %s\nheld 0x%04X for %u ms\n", cmd, mask, ms);
     } else if (sscanf(cmd, "trophy %u", &val) == 1) {
         /* Unlock a trophy through ps3recomp's sceNpTrophyUnlockTrophy, as the

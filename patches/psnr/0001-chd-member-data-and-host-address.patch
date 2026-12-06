@@ -1,0 +1,141 @@
+diff --git a/server/main.go b/server/main.go
+index 58c5bf7..6dee3e1 100644
+--- a/server/main.go
++++ b/server/main.go
+@@ -19,7 +19,15 @@ func main() {
+ 	maxRooms := flag.Int("max-rooms", 1000, "room limit across all titles")
+ 	verbose := flag.Bool("v", false, "log every room event")
+ 	relay := flag.Bool("relay", false, "carry traffic between players who can't reach each other directly (uses this server's bandwidth)")
++	public := flag.String("public-ip", "", "this PC's internet address, given to remote players for anyone playing on this PC")
+ 	flag.Parse()
++	if *public != "" {
++		ip := net.ParseIP(*public).To4()
++		if ip == nil {
++			log.Fatalf("-public-ip %q is not an IPv4 address", *public)
++		}
++		copy(publicIP[:], ip)
++	}
+ 
+ 	s := NewServer(*maxRooms, *verbose)
+ 	s.relay = *relay
+diff --git a/server/rooms.go b/server/rooms.go
+index 8af163c..7357afd 100644
+--- a/server/rooms.go
++++ b/server/rooms.go
+@@ -221,17 +221,19 @@ func (s *Server) leave(r *room, c *client) []push {
+ 
+ // SET_ROOM_DATA: room_id u64 | which u8 | blob. which 0 = external data,
+ // 1 = internal data, 2 = flags (the blob is a u32; searchers see them in
+-// ROOM_LIST, so a title can mark its room closed). Only the owner writes;
+-// members get ROOM_DATA: room_id | which | blob.
++// ROOM_LIST, so a title can mark its room closed), 3 = the sender's own
++// member data (Matching2 member bin attrs; any member may write its own).
++// Only the owner writes 0-2; the others get ROOM_DATA: room_id | which |
++// blob, with the member id u16 after the blob for which 3.
+ func (s *Server) setRoomData(c *client, req uint32, rd *reader) (byte, []byte, []push) {
+ 	r, ok := s.rooms[rd.u64()]
+ 	which, data := rd.u8(), rd.blob()
+ 	switch {
+-	case rd.err != nil || which > 2 || which == 2 && len(data) != 4:
++	case rd.err != nil || which > 3 || which == 2 && len(data) != 4:
+ 		return msgError, errReply(req, errBadRequest), nil
+ 	case !ok || r.memberOf(c) == nil:
+ 		return msgError, errReply(req, errNotInRoom), nil
+-	case r.memberOf(c).id != r.owner:
++	case which != 3 && r.memberOf(c).id != r.owner:
+ 		return msgError, errReply(req, errNotOwner), nil
+ 	}
+ 	switch which {
+@@ -241,11 +243,16 @@ func (s *Server) setRoomData(c *client, req uint32, rd *reader) (byte, []byte, [
+ 		r.internal = data
+ 	case 2:
+ 		r.flags = binary.BigEndian.Uint32(data)
++	case 3:
++		r.memberOf(c).data = data
+ 	}
+ 	w := &writer{}
+ 	w.u64(r.id)
+ 	w.u8(which)
+ 	w.blob(data)
++	if which == 3 {
++		w.u16(r.memberOf(c).id)
++	}
+ 	var out []push
+ 	for _, m := range r.members {
+ 		if m.c != c {
+diff --git a/server/udp.go b/server/udp.go
+index c274419..a5c8bf9 100644
+--- a/server/udp.go
++++ b/server/udp.go
+@@ -68,12 +68,48 @@ func (s *Server) ServeUDP(pc net.PacketConn) error {
+ 	}
+ }
+ 
++// publicIP is -public-ip: this PC's address on the internet, if known.
++var publicIP [4]byte
++
++// privateIP: a LAN, link-local or carrier-grade NAT / VPN (100.64/10) address.
++func privateIP(ip [4]byte) bool {
++	return ip[0] == 10 || ip[0] == 192 && ip[1] == 168 || ip[0] == 172 && ip[1]&0xF0 == 16 ||
++		ip[0] == 169 && ip[1] == 254 || ip[0] == 100 && ip[1]&0xC0 == 64
++}
++
++// dialled: the server address c connected to, as seen on this PC.
++func dialled(c *client) ([4]byte, bool) {
++	var out [4]byte
++	if c.conn == nil {
++		return out, false
++	}
++	a, ok := c.conn.LocalAddr().(*net.TCPAddr)
++	if !ok || a.IP.To4() == nil {
++		return out, false
++	}
++	copy(out[:], a.IP.To4())
++	return out, true
++}
++
+ // endpoint is where viewer should send m's P2P traffic. From another network
+ // (a different public address), m's probed public endpoint; on the same
+ // network, m's local address, since most routers can't loop traffic from
+ // their LAN back to their own public address. Without a probe it falls back
+ // to what TCP shows: m's address and the P2P port m declared.
++//
++// A member playing on the server's own PC connects over loopback, so all it
++// reports is 127.x. Someone on the server's LAN (or a VPN) reaches that PC at
++// the address they dialled; someone from the internet, at -public-ip.
+ func endpoint(m, viewer *client) ([4]byte, uint16) {
++	if m.ip[0] == 127 && viewer.ip[0] != 127 {
++		if privateIP(viewer.ip) {
++			if d, ok := dialled(viewer); ok {
++				return d, m.p2pPort
++			}
++		} else if publicIP != ([4]byte{}) {
++			return publicIP, m.p2pPort
++		}
++	}
+ 	if m.udpPort != 0 && m.ip != viewer.ip {
+ 		return m.udpIP, m.udpPort
+ 	}
+diff --git a/server/udp_test.go b/server/udp_test.go
+index d6cadb8..b6a48a2 100644
+--- a/server/udp_test.go
++++ b/server/udp_test.go
+@@ -109,3 +109,18 @@ func TestEndpointPerViewer(t *testing.T) {
+ 		t.Fatalf("no probe: %v:%d, want what TCP shows", ip, port)
+ 	}
+ }
++
++// The host plays on the server's PC: remote players get -public-ip.
++func TestEndpointHostOnServerPC(t *testing.T) {
++	host := &client{ip: [4]byte{127, 0, 0, 1}, p2pPort: 3658,
++		udpIP: [4]byte{127, 0, 0, 1}, udpPort: 3658, localIP: [4]byte{127, 0, 0, 1}}
++	elsewhere := &client{ip: [4]byte{198, 51, 100, 9}}
++	publicIP = [4]byte{203, 0, 113, 7}
++	defer func() { publicIP = [4]byte{} }()
++	if ip, port := endpoint(host, elsewhere); ip != publicIP || port != 3658 {
++		t.Fatalf("from the internet: %v:%d, want the public address", ip, port)
++	}
++	if ip, _ := endpoint(host, &client{ip: [4]byte{127, 0, 0, 1}}); ip != host.localIP {
++		t.Fatalf("from the same PC: %v, want loopback", ip)
++	}
++}

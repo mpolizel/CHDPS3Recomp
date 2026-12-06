@@ -8,6 +8,7 @@ The player unzips it, opens CHDLauncher.exe, picks the game's PKG (and the
 
   CHDLauncher.exe       the launcher (build_launcher.bat), no game code
   python/               the portable Python the installer runs on (tools/bundle_python.py)
+  online/               psnr.exe, the online server (tools/build_psnr.py), and its licence
   ext/ps3recomp/        ps3recomp's tracked files with patches/ps3recomp applied, marked
                         .chd-patched, so the installer needs no Git
   the port's sources, tools/install.py, ps3crypt.py and build_prx.py, the docs,
@@ -132,6 +133,12 @@ def main():
         copy(os.path.join(rla, f), os.path.join(stage, "ext", "rl-achievements", f))
 
     copy(launcher, os.path.join(stage, "CHDLauncher.exe"))
+    # The online server (Online > Host a game) and its MIT licence.
+    psnr = os.path.join(ROOT, "build-psnr", "psnr.exe")
+    if not os.path.isfile(psnr):
+        sys.exit("build-psnr/psnr.exe is not built: run tools/build_psnr.py first")
+    copy(psnr, os.path.join(stage, "online", "psnr.exe"))
+    copy(os.path.join(ROOT, "third_party", "psnr", "LICENSE"), os.path.join(stage, "online", "LICENSE-psnr.txt"))
     shutil.copytree(os.path.join(ROOT, "python"), os.path.join(stage, "python"),
                     ignore=shutil.ignore_patterns("__pycache__"))
 

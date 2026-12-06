@@ -135,12 +135,24 @@ Open them in the launcher under **Settings**, or press **F1** in the game to ope
 | Fullscreen picture | Keep the game's shape (black bars on ultrawide or 16:10), Stretch | right away |
 | Window size | 1280x720, 1600x900, 1920x1080, 2560x1440 | right away |
 | Volume | 0 to 100% | right away (the game's session in Windows' mixer) |
-| Resolution | 1920x1080 (default), 1280x720 | next start |
+| Resolution | 3840x2160 (4K, sharp), 2560x1440, 1920x1080 (default), 1280x720 | next start |
 | VSync | On, Off | next start |
 | Show FPS | Off, On (in the title) | right away |
 | Esc closes the game | No, Yes | right away |
+| Keyboard player | Only without a controller (default), Always player 1 | next start |
+| Swap players 1 and 2 | No, Yes | next start |
 
 While the settings are open over the game, the controller doesn't reach the game.
+
+**Resolution 3840x2160**: the game draws 1920x1080, so on a 4K screen each of its pixels becomes an exact 2x2 block, drawn sharp (nearest pixel) instead of blurred. Any other size that is a whole multiple is drawn sharp too; the rest, such as 2560x1440, is scaled smoothly.
+
+### Local co-op
+
+**Local Play** takes up to 4 players on one PC: each Xbox (XInput) controller is one player, and a player joins with Start. By default the keyboard plays only while no controller is connected. For the keyboard and a controller together, set **Keyboard player** to **Always player 1**: the keyboard is player 1 and the controllers are players 2 to 4. Windows decides the controllers' order; if yours comes out as player 2, set **Swap players 1 and 2**.
+
+### Importing a save
+
+**Game > Import a save** continues from a save made in RPCS3. Pick RPCS3's folder (the one with `rpcs3.exe`) or the save's own folder, whose name ends in `__CASTLEVANIA-HOD-SAVE`. The launcher finds it, copies your current save to `save-backups\<date>_before_import` first, and replaces it. A save from another release of the game gets this one's title id. A save copied straight from a PS3 is encrypted and is refused: decrypt it on the PS3 first (Apollo Save Tool can), then import that copy.
 
 **Resolution** (next start): 1920x1080, the default and the game's own (it renders internally at that size), or 1280x720, lighter. At 1080p the backend used to take the game's 1920x1080 surfaces and title art for "the frame so far" because they matched the display, and drew them black; the port turns that guess off (`SCREEN_AS_TEX=0`) and the runtime patch no longer applies it to the game's own render targets.
 
