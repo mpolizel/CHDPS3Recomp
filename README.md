@@ -150,6 +150,12 @@ While the settings are open over the game, the controller doesn't reach the game
 
 **Local Play** takes up to 4 players on one PC: each Xbox (XInput) controller is one player, and a player joins with Start. By default the keyboard plays only while no controller is connected. For the keyboard and a controller together, set **Keyboard player** to **Always player 1**: the keyboard is player 1 and the controllers are players 2 to 4. Windows decides the controllers' order; if yours comes out as player 2, set **Swap players 1 and 2**.
 
+### Online play
+
+**Online** in the launcher plays the game's Online Play (Co-op and Survival, up to 6 players) without PSN. One player chooses **Host a game**: the launcher runs a small matchmaking server ([psnr](https://github.com/sp00nznet/psnr), in `online\`), shows the address to give friends, asks Windows Firewall to let the server and the game in, and asks the router to forward the ports (UPnP). The others choose **Join a friend** and type only the host's IP address. In the game the host picks Co-op Mode or Survival Mode and **Create a Team**; the others pick the same mode and **Quick Match**. Then **Finalize Team**, everyone chooses **Ready**, and the host chooses **Start the Game**.
+
+If the router doesn't do UPnP, the host forwards TCP and UDP 36100 and UDP 3658 to their PC. Behind CGNAT, use a VPN such as Tailscale or ZeroTier and give friends the VPN address. Every player needs the same version and a different name (**Online > Your online name**). **Online > How online play works** has the details.
+
 ### Importing a save
 
 **Game > Import a save** continues from a save made in RPCS3. Pick RPCS3's folder (the one with `rpcs3.exe`) or the save's own folder, whose name ends in `__CASTLEVANIA-HOD-SAVE`. The launcher finds it, copies your current save to `save-backups\<date>_before_import` first, and replaces it. A save from another release of the game gets this one's title id. A save copied straight from a PS3 is encrypted and is refused: decrypt it on the PS3 first (Apollo Save Tool can), then import that copy.

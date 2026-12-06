@@ -1064,7 +1064,7 @@ static void show_online_help()
          L"1.  Online > Host a game. The server starts and the panel shows your address.\n"
          L"2.  Send that address to your friends (copy it with X / C).\n"
          L"3.  Choose Play as host (Enter / A).\n"
-         L"4.  In the game: Online Play > Co-op, Create a Team, pick the chapter, then Create Team.\n"
+         L"4.  In the game: Online Play > Co-op Mode or Survival Mode, Create a Team, then Create Team.\n"
          L"5.  Your friends use Quick Match and land in your team. Invitations don't work yet.\n"
          L"6.  When everyone is in: Finalize Team, everyone chooses Ready, and you Start the Game.\n\n"
          L"The server keeps running while the launcher is open; Online > Stop hosting ends it."},
@@ -1092,7 +1092,7 @@ static void show_online_help()
          L"2.  Type the host's IP address, or paste it (Ctrl+V, or X on a controller), for example "
          L"203.0.113.7. Only the IP: the launcher adds the rest.\n"
          L"3.  The launcher checks that the host's server answers, then starts the game.\n"
-         L"4.  In the game: Online Play > Co-op > Quick Match.\n\n"
+         L"4.  In the game: Online Play > the host's mode (Co-op or Survival) > Quick Match.\n\n"
          L"If the server doesn't answer: check the address, and that the host's server is running, their router "
          L"forwards the ports (page 3), and their Windows Firewall allows the server."},
     };
