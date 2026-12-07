@@ -132,10 +132,44 @@ index a21adb80..52184be6 100644
          /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
          { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index ab241cfa..a4faf7bb 100644
+index ab241cfa..6180784c 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
-@@ -235,6 +235,8 @@ static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0;
+@@ -8,7 +8,10 @@
+  *     XInput1_3.dll, XInput9_1_0.dll); no XInput DLL means no pads
+  *   - Everywhere else / if PS3RECOMP_PAD_USE_SDL2 is defined: SDL2 GameController
+  *
+- * Define PS3RECOMP_PAD_USE_SDL2 to force SDL2 backend on Windows.
++ * Define PS3RECOMP_PAD_USE_SDL2 to force SDL2 backend on Windows. XInput only
++ * sees Xbox-style pads; SDL2 also reads DualShock 4, DualSense, Switch Pro and
++ * most generic DirectInput pads. On Windows the keyboard is still read with
++ * GetAsyncKeyState either way: SDL's keyboard state needs an SDL window.
+  */
+ 
+ #include <time.h>
+@@ -62,6 +65,12 @@ static double pad_clock(unsigned long long t0_ms)
+ #endif
+ 
+ #if PAD_BACKEND_SDL2
++  #if defined(_WIN32)
++    #ifndef WIN32_LEAN_AND_MEAN
++      #define WIN32_LEAN_AND_MEAN
++    #endif
++    #include <windows.h>   /* keyboard and window focus, as with XInput */
++  #endif
+   #include <SDL2/SDL.h>
+ #endif
+ 
+@@ -213,7 +222,7 @@ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+  * keyboard state, which is kept current by whoever pumps SDL's events (in
+  * practice the window of the video backend). PS3RECOMP_PAD_KEYBOARD_SDL selects
+  * the SDL source on macOS too, which is how the keyboard test is built. */
+-#if PAD_BACKEND_XINPUT
++#if defined(_WIN32)
+ static int pad_host_window_focused(void)
+ {
+     HWND fg = GetForegroundWindow();
+@@ -235,6 +244,8 @@ static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0;
  #define PADKEY_W 'W'
  #define PADKEY_1 '1'
  #define PADKEY_2 '2'
@@ -144,7 +178,7 @@ index ab241cfa..a4faf7bb 100644
  #define PADKEY_RETURN VK_RETURN
  #define PADKEY_TAB VK_TAB
  #elif defined(__APPLE__) && !defined(PS3RECOMP_PAD_KEYBOARD_SDL)
-@@ -271,6 +273,8 @@ static int pad_key_down(int key)
+@@ -271,6 +282,8 @@ static int pad_key_down(int key)
  #define PADKEY_W 13
  #define PADKEY_1 18
  #define PADKEY_2 19
@@ -153,7 +187,7 @@ index ab241cfa..a4faf7bb 100644
  #define PADKEY_RETURN 36
  #define PADKEY_TAB 48
  #elif PAD_BACKEND_SDL2
-@@ -297,10 +301,24 @@ static int pad_key_down(int key)
+@@ -297,17 +310,112 @@ static int pad_key_down(int key)
  #define PADKEY_W SDL_SCANCODE_W
  #define PADKEY_1 SDL_SCANCODE_1
  #define PADKEY_2 SDL_SCANCODE_2
@@ -163,6 +197,76 @@ index ab241cfa..a4faf7bb 100644
  #define PADKEY_TAB SDL_SCANCODE_TAB
  #endif
  
+-static void pad_poll_keyboard(void)
++/* The keyboard's key for each PS3 button and for the right stick: the
++ * defaults below, or PAD_KEYMAP="CROSS=5A,CIRCLE=58,RUP=49,..." (Windows
++ * virtual-key codes in hex; the launcher's Controls screen writes them to
++ * config.ini and src/port_settings.c passes them on). The left stick follows
++ * the d-pad keys. The first 16 entries are also the PS3 buttons a controller
++ * can be remapped to (PAD_SDLMAP). */
++enum { PADK_UP, PADK_DOWN, PADK_LEFT, PADK_RIGHT, PADK_CROSS, PADK_CIRCLE, PADK_SQUARE, PADK_TRIANGLE,
++       PADK_L1, PADK_R1, PADK_L2, PADK_R2, PADK_L3, PADK_R3, PADK_START, PADK_SELECT,
++       PADK_RUP, PADK_RDOWN, PADK_RLEFT, PADK_RRIGHT, PADK_COUNT, PADK_BUTTONS = PADK_RUP };
++static const char* const s_padk_names[PADK_COUNT] = {
++    "UP", "DOWN", "LEFT", "RIGHT", "CROSS", "CIRCLE", "SQUARE", "TRIANGLE",
++    "L1", "R1", "L2", "R2", "L3", "R3", "START", "SELECT", "RUP", "RDOWN", "RLEFT", "RRIGHT" };
++static const u16 s_padk_bits[PADK_BUTTONS] = {
++    CELL_PAD_CTRL_UP, CELL_PAD_CTRL_DOWN, CELL_PAD_CTRL_LEFT, CELL_PAD_CTRL_RIGHT,
++    CELL_PAD_CTRL_CROSS, CELL_PAD_CTRL_CIRCLE, CELL_PAD_CTRL_SQUARE, CELL_PAD_CTRL_TRIANGLE,
++    CELL_PAD_CTRL_L1, CELL_PAD_CTRL_R1, CELL_PAD_CTRL_L2, CELL_PAD_CTRL_R2,
++    CELL_PAD_CTRL_L3, CELL_PAD_CTRL_R3, CELL_PAD_CTRL_START, CELL_PAD_CTRL_SELECT };
++static int s_padk_keys[PADK_COUNT] = {
++    PADKEY_UP, PADKEY_DOWN, PADKEY_LEFT, PADKEY_RIGHT, PADKEY_Z, PADKEY_X, PADKEY_A, PADKEY_S,
++    PADKEY_Q, PADKEY_W, PADKEY_1, PADKEY_2, PADKEY_3, PADKEY_4, PADKEY_RETURN, PADKEY_TAB,
++#ifdef _WIN32
++    'I', 'K', 'J', 'L',
++#else
++    -1, -1, -1, -1,     /* right stick on the keyboard: Windows only */
++#endif
++};
++
++/* "NAME" (n chars) in s_padk_names, or -1. */
++static int pad_padk_index(const char* name, size_t n)
++{
++    for (int i = 0; i < PADK_COUNT; i++)
++        if (strlen(s_padk_names[i]) == n && !strncmp(s_padk_names[i], name, n)) return i;
++    return -1;
++}
++
++/* The first n chars of a and b match, case aside (GUID strings). */
++static int pad_strnieq(const char* a, const char* b, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        int x = a[i], y = b[i];
++        if (x >= 'A' && x <= 'Z') x += 32;
++        if (y >= 'A' && y <= 'Z') y += 32;
++        if (x != y) return 0;
++        if (!x) return 1;
++    }
++    return 1;
++}
++
++static void pad_keymap_load(void)
++{
++    static int done = 0;
++    if (done) return;
++    done = 1;
++#ifdef _WIN32
++    const char* e = getenv("PAD_KEYMAP");
++    while (e && *e) {
++        const char* eq = strchr(e, '=');
++        const char* end = strchr(e, ',');
++        if (!end) end = e + strlen(e);
++        if (eq && eq < end) {
++            int k = pad_padk_index(e, (size_t)(eq - e));
++            int vk = (int)strtol(eq + 1, NULL, 16);
++            if (k >= 0) s_padk_keys[k] = vk > 0 && vk < 256 ? vk : -1;
++        }
++        e = *end ? end + 1 : end;
++    }
++#endif
++}
++
 +/* Buttons held by a test harness (CELL_PAD_CTRL_* bits, port 0), on top of
 + * the keyboard and regardless of focus: a port's debug console sets this to
 + * drive menus without synthesised key events, which the game can miss while
@@ -175,13 +279,16 @@ index ab241cfa..a4faf7bb 100644
 + * for rumble. pad_arrange() sets it after each poll. */
 +static int s_port_slot[PAD_MAX_HOST_PORTS] = { 0, 1, 2, 3 };
 +
- static void pad_poll_keyboard(void)
++/* The keyboard into hs (connected unless PAD_NO_KEYBOARD); 0: no keyboard. */
++static int pad_read_keyboard(PadHostState* hs)
  {
      static int off = -1;
-@@ -308,6 +326,17 @@ static void pad_poll_keyboard(void)
-     if (off) return;
+     if (off < 0) off = getenv("PAD_NO_KEYBOARD") ? 1 : 0;
+-    if (off) return;
++    if (off) return 0;
++    pad_keymap_load();
  
-     PadHostState* hs = &s_host_state[0];
+-    PadHostState* hs = &s_host_state[0];
 +    if (g_pad_inject_buttons) {
 +        const u32 b = g_pad_inject_buttons;
 +        hs->buttons = (u16)b;
@@ -191,34 +298,64 @@ index ab241cfa..a4faf7bb 100644
 +        hs->analog_rx = hs->analog_ry = 128;
 +        hs->trigger_l2 = (u8)((b & CELL_PAD_CTRL_L2) ? 255 : 0);
 +        hs->trigger_r2 = (u8)((b & CELL_PAD_CTRL_R2) ? 255 : 0);
-+        return;
++        return 1;
 +    }
      if (!pad_host_window_focused()) {
          /* Release everything on focus loss, or a key held while alt-tabbing
           * would stay down forever. */
-@@ -326,6 +355,7 @@ static void pad_poll_keyboard(void)
-         { PADKEY_Q,      CELL_PAD_CTRL_L1 },      { PADKEY_W,     CELL_PAD_CTRL_R1 },
-         { PADKEY_1,      CELL_PAD_CTRL_L2 },      { PADKEY_2,     CELL_PAD_CTRL_R2 },
-         { PADKEY_RETURN, CELL_PAD_CTRL_START },   { PADKEY_TAB,   CELL_PAD_CTRL_SELECT },
-+        { PADKEY_3,      CELL_PAD_CTRL_L3 },      { PADKEY_4,     CELL_PAD_CTRL_R3 },
-     };
+@@ -315,22 +423,12 @@ static void pad_poll_keyboard(void)
+         hs->analog_lx = hs->analog_ly = 128;
+         hs->analog_rx = hs->analog_ry = 128;
+         hs->connected = 1;
+-        return;
++        return 1;
+     }
  
+-    static const struct { int vk; u16 btn; } map[] = {
+-        { PADKEY_UP,     CELL_PAD_CTRL_UP },      { PADKEY_DOWN,  CELL_PAD_CTRL_DOWN },
+-        { PADKEY_LEFT,   CELL_PAD_CTRL_LEFT },    { PADKEY_RIGHT, CELL_PAD_CTRL_RIGHT },
+-        { PADKEY_Z,      CELL_PAD_CTRL_CROSS },   { PADKEY_X,     CELL_PAD_CTRL_CIRCLE },
+-        { PADKEY_A,      CELL_PAD_CTRL_SQUARE },  { PADKEY_S,     CELL_PAD_CTRL_TRIANGLE },
+-        { PADKEY_Q,      CELL_PAD_CTRL_L1 },      { PADKEY_W,     CELL_PAD_CTRL_R1 },
+-        { PADKEY_1,      CELL_PAD_CTRL_L2 },      { PADKEY_2,     CELL_PAD_CTRL_R2 },
+-        { PADKEY_RETURN, CELL_PAD_CTRL_START },   { PADKEY_TAB,   CELL_PAD_CTRL_SELECT },
+-    };
+-
      u16 btns = 0;
-@@ -338,7 +368,13 @@ static void pad_poll_keyboard(void)
+-    for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++)
+-        if (pad_key_down(map[i].vk)) btns |= map[i].btn;
++    for (int i = 0; i < PADK_BUTTONS; i++)
++        if (s_padk_keys[i] >= 0 && pad_key_down(s_padk_keys[i])) btns |= s_padk_bits[i];
+ 
+     hs->buttons   = btns;
+     hs->connected = 1;
+@@ -338,7 +436,11 @@ static void pad_poll_keyboard(void)
                           (btns & CELL_PAD_CTRL_RIGHT) ? 255 : 128);
      hs->analog_ly = (u8)((btns & CELL_PAD_CTRL_UP) ? 0 :
                           (btns & CELL_PAD_CTRL_DOWN) ? 255 : 128);
-+    /* Right stick on I/J/K/L (Windows only; centred elsewhere). */
-+#ifdef _WIN32
-+    hs->analog_rx = (u8)(pad_key_down('J') ? 0 : pad_key_down('L') ? 255 : 128);
-+    hs->analog_ry = (u8)(pad_key_down('I') ? 0 : pad_key_down('K') ? 255 : 128);
-+#else
-     hs->analog_rx = hs->analog_ry = 128;
-+#endif
+-    hs->analog_rx = hs->analog_ry = 128;
++    /* Right stick on I/J/K/L by default (Windows only; centred elsewhere). */
++#define PAD_KEY(k) (s_padk_keys[k] >= 0 && pad_key_down(s_padk_keys[k]))
++    hs->analog_rx = (u8)(PAD_KEY(PADK_RLEFT) ? 0 : PAD_KEY(PADK_RRIGHT) ? 255 : 128);
++    hs->analog_ry = (u8)(PAD_KEY(PADK_RUP) ? 0 : PAD_KEY(PADK_RDOWN) ? 255 : 128);
++#undef PAD_KEY
      hs->trigger_l2 = (u8)((btns & CELL_PAD_CTRL_L2) ? 255 : 0);
      hs->trigger_r2 = (u8)((btns & CELL_PAD_CTRL_R2) ? 255 : 0);
  
-@@ -439,6 +475,19 @@ static void pad_poll_xinput(void)
+@@ -346,6 +448,12 @@ static void pad_poll_keyboard(void)
+       if (!said && btns) { said = 1;
+           printf("[cellPad] keyboard fallback active on port 0 (no controller)\n");
+           fflush(stdout); } }
++    return 1;
++}
++
++static void pad_poll_keyboard(void)
++{
++    pad_read_keyboard(&s_host_state[0]);
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -439,6 +547,19 @@ static void pad_poll_xinput(void)
          s_pad_empty_until[i] = 0;
  
          s_host_state[i].connected = 1;
@@ -238,7 +375,184 @@ index ab241cfa..a4faf7bb 100644
          XINPUT_GAMEPAD* gp = &state.Gamepad;
  
          /* Map XInput buttons to PS3 CELL_PAD_CTRL_* */
-@@ -789,6 +838,54 @@ static unsigned long long pad_now_ms(void)
+@@ -526,10 +647,14 @@ static u8 pad_sdl_trigger_to_u8(int raw)
+     return (u8)val;
+ }
+ 
+-/* Send port i's rumble state to its controller, with a fresh duration. */
++/* Send PS3 port i's rumble state to the controller behind it (s_port_slot:
++ * with the keyboard as player 1, or players 1 and 2 swapped, port i is not
++ * controller i), with a fresh duration. */
+ static void pad_sdl_rumble_send(int i)
+ {
+-    SDL_GameController* gc = s_sdl_controllers[i];
++    const int slot = s_port_slot[i];
++    if (slot < 0 || slot >= PAD_MAX_HOST_PORTS) return;
++    SDL_GameController* gc = s_sdl_controllers[slot];
+     if (!gc) return;
+     PadRumble* r = &s_rumble[i];
+     const int on = r->lo || r->hi;
+@@ -562,6 +687,62 @@ static void pad_sdl_rumble_send(int i)
+  * disconnected). */
+ #define PAD_SDL_RESCAN_MS 1000
+ 
++/* Which SDL input each PS3 button (PADK_UP..PADK_SELECT) of controller slot i
++ * reads: an SDL_GameControllerButton, PAD_SDL_AXIS + an SDL_GameControllerAxis
++ * (the triggers), or -1 for none. The defaults are the controller's own
++ * layout by position; PAD_SDLMAP="<guid>:CROSS=b,L2=lefttrigger;<guid>:..."
++ * changes it for the controllers of that model (the GUID as
++ * SDL_JoystickGetGUIDString writes it; the launcher's Controls screen). */
++#define PAD_SDL_AXIS 100
++static const int s_sdl_default_map[PADK_BUTTONS] = {
++    SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN,
++    SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT,
++    SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_Y,
++    SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
++    PAD_SDL_AXIS + SDL_CONTROLLER_AXIS_TRIGGERLEFT, PAD_SDL_AXIS + SDL_CONTROLLER_AXIS_TRIGGERRIGHT,
++    SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK,
++    SDL_CONTROLLER_BUTTON_START, SDL_CONTROLLER_BUTTON_BACK };
++static int  s_sdl_map[PAD_MAX_HOST_PORTS][PADK_BUTTONS];
++static char s_sdl_guidstr[PAD_MAX_HOST_PORTS][33];
++
++static void pad_sdl_map_load(int slot, SDL_JoystickGUID guid)
++{
++    memcpy(s_sdl_map[slot], s_sdl_default_map, sizeof s_sdl_default_map);
++    SDL_JoystickGetGUIDString(guid, s_sdl_guidstr[slot], sizeof s_sdl_guidstr[slot]);
++    const char* e = getenv("PAD_SDLMAP");
++    const size_t gl = strlen(s_sdl_guidstr[slot]);
++    while (e && *e) {
++        const char* seg_end = strchr(e, ';');
++        if (!seg_end) seg_end = e + strlen(e);
++        const char* colon = memchr(e, ':', (size_t)(seg_end - e));
++        if (colon && (size_t)(colon - e) == gl && pad_strnieq(e, s_sdl_guidstr[slot], gl)) {
++            const char* t = colon + 1;
++            while (t < seg_end) {
++                const char* tend = memchr(t, ',', (size_t)(seg_end - t));
++                if (!tend) tend = seg_end;
++                const char* eq = memchr(t, '=', (size_t)(tend - t));
++                if (eq) {
++                    int k = pad_padk_index(t, (size_t)(eq - t));
++                    char v[32];
++                    size_t vn = (size_t)(tend - eq - 1);
++                    if (vn >= sizeof v) vn = sizeof v - 1;
++                    memcpy(v, eq + 1, vn);
++                    v[vn] = 0;
++                    if (k >= 0 && k < PADK_BUTTONS) {
++                        SDL_GameControllerButton b = SDL_GameControllerGetButtonFromString(v);
++                        SDL_GameControllerAxis a = SDL_GameControllerGetAxisFromString(v);
++                        s_sdl_map[slot][k] = b != SDL_CONTROLLER_BUTTON_INVALID ? (int)b
++                                           : a != SDL_CONTROLLER_AXIS_INVALID ? PAD_SDL_AXIS + (int)a : -1;
++                    }
++                }
++                t = tend + 1;
++            }
++            fprintf(stderr, "[cellPad] controller %s: buttons from PAD_SDLMAP\n", s_sdl_guidstr[slot]);
++        }
++        e = *seg_end ? seg_end + 1 : seg_end;
++    }
++}
++
+ static int pad_sdl_port_of(SDL_JoystickID id)
+ {
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
+@@ -607,12 +788,14 @@ static void pad_sdl_scan(void)
+         s_sdl_ids[port] = id;
+         s_sdl_last_guid[port] = guid;
+         s_sdl_had[port] = 1;
++        pad_sdl_map_load(port, guid);
+         memset(&s_rumble[port], 0, sizeof s_rumble[port]);   /* nothing left over from before */
+         SDL_GameControllerRumble(gc, 0, 0, 0);
+         const char* name = SDL_GameControllerName(gc);
+-        fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %d)%s\n",
++        const char* path = SDL_JoystickPathForIndex(idx);
++        fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %d, %s)%s\n",
+                 back ? "reconnected" : "connected", port, name ? name : "?", (int)id,
+-                SDL_GameControllerHasRumble(gc) ? "" : " (no rumble)");
++                path ? path : "?", SDL_GameControllerHasRumble(gc) ? "" : " (no rumble)");
+     }
+ }
+ 
+@@ -652,37 +835,39 @@ static void pad_poll_sdl2(void)
+         SDL_GameController* gc = s_sdl_controllers[i];
+         if (!gc) {
+             pad_host_release(&s_host_state[i]);
+-            memset(&s_rumble[i], 0, sizeof s_rumble[i]);
+             continue;
+         }
+ 
+         s_host_state[i].connected = 1;
++        /* PAD_FOCUS_ONLY=1, as in pad_poll_xinput. */
++        {
++            static int focus_only = -1;
++            if (focus_only < 0) { const char* e = getenv("PAD_FOCUS_ONLY"); focus_only = e && *e == '1'; }
++            if (focus_only && !pad_host_window_focused()) {
++                pad_host_release(&s_host_state[i]);
++                s_host_state[i].connected = 1;
++                continue;
++            }
++        }
+ 
+-        /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
+-        if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
+-            pad_sdl_rumble_send(i);
+-
++        /* Each PS3 button from its SDL input (s_sdl_map). A trigger counts
++         * as pressed past 3000 of 32767; L2/R2's analog value is their
++         * trigger's, or full while a button behind them is held. */
+         u16 btns = 0;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))          btns |= CELL_PAD_CTRL_SELECT;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSTICK))     btns |= CELL_PAD_CTRL_L3;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK))    btns |= CELL_PAD_CTRL_R3;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START))         btns |= CELL_PAD_CTRL_START;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_UP))       btns |= CELL_PAD_CTRL_UP;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))    btns |= CELL_PAD_CTRL_RIGHT;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_DOWN))     btns |= CELL_PAD_CTRL_DOWN;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_LEFT))     btns |= CELL_PAD_CTRL_LEFT;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  btns |= CELL_PAD_CTRL_L1;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) btns |= CELL_PAD_CTRL_R1;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_Y))             btns |= CELL_PAD_CTRL_TRIANGLE;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B))             btns |= CELL_PAD_CTRL_CIRCLE;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A))             btns |= CELL_PAD_CTRL_CROSS;
+-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_X))             btns |= CELL_PAD_CTRL_SQUARE;
+-
+-        /* Triggers via axis */
+-        int lt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+-        int rt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+-        if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
+-        if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
++        int lt = 0, rt = 0;
++        for (int k = 0; k < PADK_BUTTONS; k++) {
++            const int src = s_sdl_map[i][k];
++            int v = 0;
++            if (src >= PAD_SDL_AXIS) {
++                v = SDL_GameControllerGetAxis(gc, (SDL_GameControllerAxis)(src - PAD_SDL_AXIS));
++                if (v < 0) v = 0;
++            } else if (src >= 0) {
++                v = SDL_GameControllerGetButton(gc, (SDL_GameControllerButton)src) ? 32767 : 0;
++            }
++            if (v > 3000) btns |= s_padk_bits[k];
++            if (k == PADK_L2) lt = v;
++            if (k == PADK_R2) rt = v;
++        }
+ 
+         s_host_state[i].buttons = btns;
+ 
+@@ -739,6 +924,14 @@ static void pad_init_backend(void)
+              * cared. SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0 in the
+              * environment still wins over this. */
+             SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
++#ifdef _WIN32
++            /* Windows: SDL's Raw Input driver (Xbox pads among others) gets
++             * its reports as window messages, on the thread that started the
++             * subsystem. Nothing here pumps messages -- the guest polls from
++             * its own threads -- so the pad was opened and never pressed
++             * anything. SDL's own joystick thread pumps them instead. */
++            SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
++#endif
+             SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+         }
+         s_sdl_inited = 1;
+@@ -789,6 +982,153 @@ static unsigned long long pad_now_ms(void)
  #endif
  }
  
@@ -259,8 +573,107 @@ index ab241cfa..a4faf7bb 100644
 +    hs->trigger_r2 = (u8)((b & CELL_PAD_CTRL_R2) ? 255 : 0);
 +}
 +
++/* Controller slot i's model (SDL GUID string), "" if none or not known. */
++static const char* pad_slot_guid(int slot)
++{
++#if PAD_BACKEND_SDL2
++    return s_sdl_controllers[slot] ? s_sdl_guidstr[slot] : "";
++#else
++    (void)slot;
++    return "";
++#endif
++}
++
++/* PAD_PLAYERS="keyboard,pad:<guid>#0,auto,none": who each PS3 port is (the
++ * launcher's Controls screen, through config.ini [Controls] Player1..4).
++ *   keyboard       the keyboard
++ *   pad:<guid>#n   the n-th connected controller of that model (0 = first)
++ *   auto           the next controller no other port asked for; player 1
++ *                  falls back to the keyboard when there is none
++ *   none           nobody
++ * Unset, or every port auto: the arrangement below (PAD_KEYBOARD_P1,
++ * PAD_SWAP12) as before. */
++#define PAD_SPEC_LEN 48
++static char s_player_spec[PAD_MAX_HOST_PORTS][PAD_SPEC_LEN];
++
++static int pad_players_load(void)
++{
++    static int explicit_players = -1;
++    if (explicit_players >= 0) return explicit_players;
++    explicit_players = 0;
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) strcpy(s_player_spec[p], "auto");
++    const char* e = getenv("PAD_PLAYERS");
++    for (int p = 0; e && *e && p < PAD_MAX_HOST_PORTS; p++) {
++        const char* end = strchr(e, ',');
++        if (!end) end = e + strlen(e);
++        size_t n = (size_t)(end - e);
++        if (n >= PAD_SPEC_LEN) n = PAD_SPEC_LEN - 1;
++        memcpy(s_player_spec[p], e, n);
++        s_player_spec[p][n] = 0;
++        if (strcmp(s_player_spec[p], "auto")) explicit_players = 1;
++        e = *end ? end + 1 : end;
++    }
++    if (explicit_players)
++        fprintf(stderr, "[cellPad] players: %s | %s | %s | %s\n",
++                s_player_spec[0], s_player_spec[1], s_player_spec[2], s_player_spec[3]);
++    return explicit_players;
++}
++
++static void pad_arrange_players(void)
++{
++    PadHostState dev[PAD_MAX_HOST_PORTS], kb;
++    int used[PAD_MAX_HOST_PORTS] = {0}, assigned[PAD_MAX_HOST_PORTS], kb_taken = 0;
++    memcpy(dev, s_host_state, sizeof dev);
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) assigned[p] = -2;   /* -2 nobody, -1 keyboard, else slot */
++
++    /* Named controllers first, then the keyboard, then "auto" takes what is left. */
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
++        const char* sp = s_player_spec[p];
++        if (strncmp(sp, "pad:", 4)) continue;
++        const char* hash = strchr(sp + 4, '#');
++        size_t gl = hash ? (size_t)(hash - sp - 4) : strlen(sp + 4);
++        int nth = hash ? atoi(hash + 1) : 0;
++        for (int s = 0; s < PAD_MAX_HOST_PORTS; s++) {
++            const char* g = pad_slot_guid(s);
++            if (!dev[s].connected || used[s] || strlen(g) != gl || !pad_strnieq(g, sp + 4, gl)) continue;
++            if (nth-- > 0) continue;
++            assigned[p] = s;
++            used[s] = 1;
++            break;
++        }
++    }
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
++        if (!strcmp(s_player_spec[p], "keyboard") && !kb_taken) { assigned[p] = -1; kb_taken = 1; }
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
++        if (strcmp(s_player_spec[p], "auto")) continue;
++        for (int s = 0; s < PAD_MAX_HOST_PORTS; s++)
++            if (dev[s].connected && !used[s]) { assigned[p] = s; used[s] = 1; break; }
++        if (assigned[p] == -2 && p == 0 && !kb_taken) { assigned[p] = -1; kb_taken = 1; }
++    }
++
++    int have_kb = 0;
++    pad_host_release(&kb);
++    if (kb_taken) have_kb = pad_read_keyboard(&kb);
++    for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) {
++        if (assigned[p] >= 0) {
++            s_host_state[p] = dev[assigned[p]];
++            s_port_slot[p] = assigned[p];
++        } else {
++            pad_host_release(&s_host_state[p]);
++            if (assigned[p] == -1 && have_kb) s_host_state[p] = kb;
++            s_port_slot[p] = -1;
++        }
++    }
++    /* Port 0 is always served (see cellPadGetData); a test harness's buttons
++     * reach it whoever it is. */
++    if (!s_host_state[0].connected) s_host_state[0].connected = 1;
++    if (g_pad_inject_buttons) pad_inject_state(&s_host_state[0], g_pad_inject_buttons);
++    if (g_pad_inject_buttons_p2) pad_inject_state(&s_host_state[1], g_pad_inject_buttons_p2);
++}
++
 +static void pad_arrange(void)
 +{
++    if (pad_players_load()) { pad_arrange_players(); return; }
 +    static int kb_first = -1, swap = -1;
 +    if (kb_first < 0) {
 +        const char* e = getenv("PAD_KEYBOARD_P1");
@@ -293,16 +706,23 @@ index ab241cfa..a4faf7bb 100644
  static void pad_poll_backend(void)
  {
      static unsigned long long s_last_ms = 0;
-@@ -806,7 +903,7 @@ static void pad_poll_backend(void)
+@@ -806,7 +1146,14 @@ static void pad_poll_backend(void)
  #elif PAD_BACKEND_SDL2
      pad_poll_sdl2();
  #endif
 -    if (!s_host_state[0].connected) pad_poll_keyboard();
 +    pad_arrange();
++#if PAD_BACKEND_SDL2
++    /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS), per PS3
++     * port, now that pad_arrange has said which controller each one is. */
++    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++)
++        if (s_rumble[_i].sent_ms && now - s_rumble[_i].sent_ms >= PAD_RUMBLE_RENEW_MS)
++            pad_sdl_rumble_send(_i);
++#endif
      pad_track_assign();
      pad_unlock();
  }
-@@ -1507,11 +1604,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+@@ -1507,11 +1854,11 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
  
  #if PAD_BACKEND_XINPUT
      /* XInput keeps the motors at what they were last set to: no renewal. */

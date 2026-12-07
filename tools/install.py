@@ -56,6 +56,11 @@ TOOLCHAIN = [
     ("ninja",
      "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
      "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65", ""),
+    # Controllers (DualShock 4, DualSense, Switch Pro, generic): headers and
+    # import library for the build, SDL2.dll copied next to the game.
+    ("SDL2-2.32.10",
+     "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-devel-2.32.10-mingw.zip",
+     "f15cff5fca62ec9381a016ef1d42a95c638cd72d2f226ba5781c76fe43dbd1ac", "x86_64-w64-mingw32/bin"),
 ]
 
 
@@ -658,7 +663,9 @@ def main():
             save_state(st)
         for n, (sid, title, fn) in enumerate(STEPS, 1):
             say(f"@step {n} {len(STEPS)} {sid} {title}")
-            if sid in st["done"] and sid not in ("check", "build"):
+            # The toolchain step also runs every time: it only downloads what
+            # is missing, and a new version may add a tool (SDL2 for controllers).
+            if sid in st["done"] and sid not in ("check", "toolchain", "build"):
                 say("already done")
                 continue
             if sid == "check" and not a.pkg:

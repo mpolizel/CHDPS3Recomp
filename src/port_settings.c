@@ -8,6 +8,9 @@
  *             VSync=1|0
  *   [Controls] KeyboardP1=0|1                 the keyboard is player 1, controllers 2 to 4
  *              SwapPlayers=0|1                players 1 and 2 trade places
+ *              Player1..4=auto|keyboard|pad:<guid>#n|none   who each player is
+ *   [Keyboard] CROSS=5A ...                   the keyboard's keys (see controls_env)
+ *   [Pad <guid>] CROSS=a ...                  a controller model's buttons
  * Applied live while the game runs (the file is watched):
  *   [Display] Mode=windowed|fullscreen        (borderless fullscreen)
  *             Aspect=keep|stretch             fullscreen on a screen of another shape:
@@ -67,6 +70,62 @@ static void ini_size(const char* sec, const char* key, int dw, int dh, int* w, i
     int a = 0, b = 0;
     if (sscanf(buf, "%dx%d", &a, &b) == 2 && a >= 640 && b >= 360 && a <= 7680 && b <= 4320) { *w = a; *h = b; }
     else { *w = dw; *h = dh; }
+}
+
+/* The launcher's Controls screen -> libs/input/cellPad.c, as environment
+ * variables (an existing one wins, for tests):
+ *   [Controls] Player1..Player4 = auto|keyboard|pad:<guid>#n|none  -> PAD_PLAYERS
+ *   [Keyboard] CROSS=5A, RUP=49, ... (virtual-key codes, hex)       -> PAD_KEYMAP
+ *   [Pad <guid>] CROSS=a, L2=lefttrigger, ... (SDL names)           -> PAD_SDLMAP
+ * A section's other keys (a controller's Name) are ignored there. */
+static void section_pairs(const char* sec, char* out, size_t cap)
+{
+    static char buf[8192];
+    DWORD n = GetPrivateProfileSectionA(sec, buf, sizeof buf, CONFIG_FILE);
+    size_t len = strlen(out);
+    for (const char* p = buf; p < buf + n && *p; p += strlen(p) + 1) {
+        if (!_strnicmp(p, "Name=", 5)) continue;
+        size_t l = strlen(p);
+        if (len + l + 2 >= cap) break;
+        if (len && out[len - 1] != ':') out[len++] = ',';
+        memcpy(out + len, p, l + 1);
+        len += l;
+    }
+}
+
+static void controls_env(void)
+{
+    if (!getenv("PAD_PLAYERS")) {
+        char v[256] = "", one[64];
+        int any = 0;
+        for (int i = 1; i <= 4; i++) {
+            char key[16];
+            snprintf(key, sizeof key, "Player%d", i);
+            GetPrivateProfileStringA("Controls", key, "auto", one, sizeof one, CONFIG_FILE);
+            if (_stricmp(one, "auto")) any = 1;
+            if (i > 1) strcat(v, ",");
+            strncat(v, one, sizeof v - strlen(v) - 1);
+        }
+        if (any) _putenv_s("PAD_PLAYERS", v);
+    }
+    if (!getenv("PAD_KEYMAP")) {
+        char v[1024] = "";
+        section_pairs("Keyboard", v, sizeof v);
+        if (*v) _putenv_s("PAD_KEYMAP", v);
+    }
+    if (!getenv("PAD_SDLMAP")) {
+        static char names[8192], v[16384];
+        DWORD n = GetPrivateProfileSectionNamesA(names, sizeof names, CONFIG_FILE);
+        v[0] = 0;
+        for (const char* p = names; p < names + n && *p; p += strlen(p) + 1) {
+            if (_strnicmp(p, "Pad ", 4) || strlen(v) + strlen(p) + 4 >= sizeof v) continue;
+            if (*v) strcat(v, ";");
+            strcat(v, p + 4);
+            strcat(v, ":");
+            section_pairs(p, v, sizeof v);
+        }
+        if (*v) _putenv_s("PAD_SDLMAP", v);
+    }
 }
 
 static LiveSettings read_live(void)
@@ -154,6 +213,7 @@ void port_settings_early(unsigned* out_w, unsigned* out_h)
      * controller, and players 1 and 2 swapped. */
     if (ini_int("Controls", "KeyboardP1", 0) && !getenv("PAD_KEYBOARD_P1")) _putenv_s("PAD_KEYBOARD_P1", "1");
     if (ini_int("Controls", "SwapPlayers", 0) && !getenv("PAD_SWAP12")) _putenv_s("PAD_SWAP12", "1");
+    controls_env();
     log_header(w, h);
 }
 

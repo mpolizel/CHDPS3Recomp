@@ -39,3 +39,4 @@ dist/
 rsxcap/
 rsxcap.trigger
 /build-psnr/
+/SDL2.dll

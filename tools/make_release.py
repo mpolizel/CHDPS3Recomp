@@ -133,6 +133,13 @@ def main():
         copy(os.path.join(rla, f), os.path.join(stage, "ext", "rl-achievements", f))
 
     copy(launcher, os.path.join(stage, "CHDLauncher.exe"))
+    # SDL2.dll beside the launcher: its menu reads PlayStation, Switch and
+    # generic controllers through it (the game gets its own copy at build time).
+    sdl2 = os.path.join(ROOT, "cache", "toolchain", "SDL2-2.32.10")
+    if not os.path.isfile(os.path.join(sdl2, "x86_64-w64-mingw32", "bin", "SDL2.dll")):
+        sys.exit("cache/toolchain/SDL2-2.32.10 is missing: run the installer's toolchain step first")
+    copy(os.path.join(sdl2, "x86_64-w64-mingw32", "bin", "SDL2.dll"), os.path.join(stage, "SDL2.dll"))
+    copy(os.path.join(sdl2, "LICENSE.txt"), os.path.join(stage, "LICENSE-SDL2.txt"))
     # The online server (Online > Host a game) and its MIT licence.
     psnr = os.path.join(ROOT, "build-psnr", "psnr.exe")
     if not os.path.isfile(psnr):

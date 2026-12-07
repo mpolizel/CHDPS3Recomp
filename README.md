@@ -139,8 +139,7 @@ Open them in the launcher under **Settings**, or press **F1** in the game to ope
 | VSync | On, Off | next start |
 | Show FPS | Off, On (in the title) | right away |
 | Esc closes the game | No, Yes | right away |
-| Keyboard player | Only without a controller (default), Always player 1 | next start |
-| Swap players 1 and 2 | No, Yes | next start |
+| Controls | Each player's device; the keyboard's keys and each controller's buttons | next start |
 
 While the settings are open over the game, the controller doesn't reach the game.
 
@@ -148,7 +147,9 @@ While the settings are open over the game, the controller doesn't reach the game
 
 ### Local co-op
 
-**Local Play** takes up to 4 players on one PC: each Xbox (XInput) controller is one player, and a player joins with Start. By default the keyboard plays only while no controller is connected. For the keyboard and a controller together, set **Keyboard player** to **Always player 1**: the keyboard is player 1 and the controllers are players 2 to 4. Windows decides the controllers' order; if yours comes out as player 2, set **Swap players 1 and 2**.
+**Local Play** takes up to 4 players on one PC: each controller is one player, and a player joins with Start. The game reads controllers through [SDL2](https://www.libsdl.org/) (zlib licence; the installer downloads it with the compiler), so Xbox, DualShock 4, DualSense, Switch Pro and most generic controllers work without Steam Input or DS4Windows. By default (**Automatic**) each controller is one player in the order Windows lists them, and the keyboard plays only while no controller is connected.
+
+**Settings > Controls** fixes who is who: for each of the 4 players, pick **Automatic**, the **Keyboard**, a particular connected controller (two of the same model show as (1) and (2)) or **Nobody**. On the same screen, **Keyboard keys** and each connected controller's **buttons** are remapped on a drawing of the PS3 pad: pick a PS3 button, then press the key or the controller button you want for it (if another PS3 button had it, the two swap). A controller's buttons are kept per model, so every controller of that model uses them. The defaults are the layout below and the controller's own buttons by position. Changes apply the next time the game starts. They are stored in `config.ini` (`[Controls] Player1`..`Player4`, `[Keyboard]`, `[Pad <id>]`).
 
 ### Online play
 
@@ -289,7 +290,7 @@ mklink /J game\vfs\PS3_GAME game\base
 run.bat            # PS3_VFS_ROOT=game/vfs, log in out\run.log
 ```
 
-Keyboard: Enter = Start, Tab = Select, arrows = D-pad/left stick, Z = Cross (confirm), X = Circle (back), A = Square, S = Triangle, Q/W = L1/R1, 1/2 = L2/R2, 3/4 = L3/R3, I/J/K/L = right stick. **4 (R3) toggles the in-stage camera zoom** between the whole map and the close view. An Xbox controller replaces the keyboard when connected.
+Keyboard: Enter = Start, Tab = Select, arrows = D-pad/left stick, Z = Cross (confirm), X = Circle (back), A = Square, S = Triangle, Q/W = L1/R1, 1/2 = L2/R2, 3/4 = L3/R3, I/J/K/L = right stick. **4 (R3) toggles the in-stage camera zoom** between the whole map and the close view. A controller (Xbox, PlayStation, Switch Pro or generic) replaces the keyboard when connected.
 
 ## Port-specific code
 

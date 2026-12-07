@@ -13,8 +13,9 @@
  * built on the player's PC by tools/install.py, which this program runs with
  * its window hidden and whose @step/@progress/@error/@done lines it shows.
  *
- * Keyboard: arrows, Enter/Space, Esc/Backspace. Controller (XInput): D-pad or
- * left stick, A, B. Mouse: click, wheel.
+ * Keyboard: arrows, Enter/Space, Esc/Backspace. Controller (SDL2.dll beside the
+ * launcher, else XInput only): D-pad or left stick, bottom button = OK, right
+ * button = back. Mouse: click, wheel.
  */
 #ifndef UNICODE
 #define UNICODE
@@ -44,6 +45,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 // ------------------------------------------------------------------ paths
@@ -347,6 +349,155 @@ static std::wstring pick_folder(HWND owner, const wchar_t* title)
 
 static void import_save();
 
+// Controllers through SDL2.dll (shipped beside the launcher), loaded at run
+// time so the launcher still opens without it: then only XInput (Xbox) pads.
+// SDL2 also reads DualShock 4, DualSense, Switch Pro and generic pads. Only
+// the few entry points used here are declared; the values are SDL 2's ABI.
+// The hints that choose drivers match the game's (libs/input/cellPad.c), so a
+// controller has the same GUID in both: Settings > Controls stores a
+// controller model's buttons under it. (The game also sets
+// SDL_JOYSTICK_THREAD, which only moves Raw Input's messages to a thread of
+// SDL's; the launcher's own message loop already pumps them.)
+namespace sdl {
+typedef struct GC GC;   // SDL_GameController
+struct Guid { unsigned char data[16]; };
+static int (*InitSubSystem)(unsigned);
+static int (*SetHint)(const char*, const char*);
+static int (*NumJoysticks)(void);
+static int (*IsGameController)(int);
+static GC* (*Open)(int);
+static void (*Close)(GC*);
+static int (*Attached)(GC*);
+static int (*InstanceOf)(int);       // SDL_JoystickGetDeviceInstanceID
+static void* (*GetJoystick)(GC*);
+static int (*JoyInstance)(void*);
+static void (*Update)(void);
+static unsigned char (*Button)(GC*, int);
+static short (*Axis)(GC*, int);
+static Guid (*DeviceGuid)(int);
+static void (*GuidString)(Guid, char*, int);
+static const char* (*NameOf)(GC*);
+static int (*TypeOf)(GC*);
+static const char* (*ButtonName)(int);
+static const char* (*AxisName)(int);
+enum { INIT_GAMECONTROLLER = 0x2000, A = 0, B = 1, X = 2, Y = 3, UP = 11, DOWN = 12, LEFT = 13, RIGHT = 14,
+       BUTTONS = 21, LEFTX = 0, LEFTY = 1, TRIGGERLEFT = 4, TRIGGERRIGHT = 5, AXIS = 100, MAXPADS = 4 };
+struct Pad { GC* gc = nullptr; std::string guid; std::wstring name; int type = 0; };
+static bool ok = false;
+static Pad pads[MAXPADS];
+static DWORD scan_at = 0;
+
+static void load()
+{
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring dll(path, n);
+    dll = dll.substr(0, dll.find_last_of(L"\\/") + 1) + L"SDL2.dll";
+    HMODULE m = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!m) return;
+    auto get = [&](auto& fn, const char* name) { fn = (std::remove_reference_t<decltype(fn)>)(void*)GetProcAddress(m, name); return fn != nullptr; };
+    if (!(get(InitSubSystem, "SDL_InitSubSystem") && get(SetHint, "SDL_SetHint") && get(NumJoysticks, "SDL_NumJoysticks") &&
+          get(IsGameController, "SDL_IsGameController") && get(Open, "SDL_GameControllerOpen") &&
+          get(Close, "SDL_GameControllerClose") && get(Attached, "SDL_GameControllerGetAttached") &&
+          get(InstanceOf, "SDL_JoystickGetDeviceInstanceID") && get(GetJoystick, "SDL_GameControllerGetJoystick") &&
+          get(JoyInstance, "SDL_JoystickInstanceID") && get(Update, "SDL_GameControllerUpdate") &&
+          get(Button, "SDL_GameControllerGetButton") && get(Axis, "SDL_GameControllerGetAxis") &&
+          get(DeviceGuid, "SDL_JoystickGetDeviceGUID") && get(GuidString, "SDL_JoystickGetGUIDString") &&
+          get(NameOf, "SDL_GameControllerName") && get(TypeOf, "SDL_GameControllerGetType") &&
+          get(ButtonName, "SDL_GameControllerGetStringForButton") && get(AxisName, "SDL_GameControllerGetStringForAxis"))) return;
+    // Buttons by position (bottom = OK, right = back), also on a Switch pad;
+    // the launcher checks its own focus, so SDL must not drop events.
+    SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
+    SetHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+    ok = InitSubSystem(INIT_GAMECONTROLLER) == 0;
+}
+
+// Close what was unplugged; once a second, open what is new.
+static void refresh()
+{
+    Update();
+    bool free_slot = false;
+    for (Pad& p : pads) {
+        if (p.gc && !Attached(p.gc)) { Close(p.gc); p = Pad(); }
+        if (!p.gc) free_slot = true;
+    }
+    DWORD now = GetTickCount();
+    if (!free_slot || (int)(now - scan_at) < 0) return;
+    scan_at = now + 1000;
+    for (int i = 0, n = NumJoysticks(); i < n; i++) {
+        if (!IsGameController(i)) continue;
+        int id = InstanceOf(i);
+        bool open = false;
+        for (Pad& p : pads) if (p.gc && JoyInstance(GetJoystick(p.gc)) == id) open = true;
+        if (open) continue;
+        for (Pad& p : pads) {
+            if (p.gc) continue;
+            if (!(p.gc = Open(i))) break;
+            char g[33] = {};
+            GuidString(DeviceGuid(i), g, sizeof g);
+            p.guid = g;
+            const char* nm = NameOf(p.gc);
+            p.name = widen(nm ? nm : "Controller");
+            p.type = TypeOf(p.gc);
+            break;
+        }
+    }
+}
+
+// Every connected controller's buttons, in XInput's bits; false: none connected.
+static bool read(WORD& b, SHORT& lx, SHORT& ly)
+{
+    refresh();
+    bool any = false;
+    for (Pad& pd : pads) {
+        GC* p = pd.gc;
+        if (!p) continue;
+        any = true;
+        if (Button(p, A)) b |= XINPUT_GAMEPAD_A;
+        if (Button(p, B)) b |= XINPUT_GAMEPAD_B;
+        if (Button(p, X)) b |= XINPUT_GAMEPAD_X;
+        if (Button(p, Y)) b |= XINPUT_GAMEPAD_Y;
+        if (Button(p, UP)) b |= XINPUT_GAMEPAD_DPAD_UP;
+        if (Button(p, DOWN)) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+        if (Button(p, LEFT)) b |= XINPUT_GAMEPAD_DPAD_LEFT;
+        if (Button(p, RIGHT)) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
+        short x = Axis(p, LEFTX), y = Axis(p, LEFTY);
+        if (abs(x) > abs(lx)) lx = x;
+        if (abs(y) > abs(ly)) ly = (SHORT)(y == -32768 ? 32767 : -y);   // SDL: down is +, XInput: up is +
+    }
+    return any;
+}
+
+// The first input held on a controller of model `guid`: a button, AXIS + a
+// trigger, or -1 when nothing is.
+static int held(const std::string& guid)
+{
+    refresh();
+    for (Pad& p : pads) {
+        if (!p.gc || p.guid != guid) continue;
+        for (int b = 0; b < BUTTONS; b++) if (Button(p.gc, b)) return b;
+        if (Axis(p.gc, TRIGGERLEFT) > 16000) return AXIS + TRIGGERLEFT;
+        if (Axis(p.gc, TRIGGERRIGHT) > 16000) return AXIS + TRIGGERRIGHT;
+    }
+    return -1;
+}
+
+// "a", "lefttrigger": SDL's names, as config.ini stores them.
+static std::string source_name(int src)
+{
+    const char* n = src >= AXIS ? AxisName(src - AXIS) : ButtonName(src);
+    return n ? n : "";
+}
+
+static int source_of(const std::string& name)
+{
+    if (!ok) return -1;
+    for (int b = 0; b < BUTTONS; b++) { const char* n = ButtonName(b); if (n && name == n) return b; }
+    for (int a : {TRIGGERLEFT, TRIGGERRIGHT}) { const char* n = AxisName(a); if (n && name == n) return AXIS + a; }
+    return -1;
+}
+}  // namespace sdl
+
 // ------------------------------------------------------------- menu model
 
 struct Item {
@@ -364,7 +515,7 @@ struct Category {
     float pos = 0;     // animated selection
 };
 
-enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating, Info, Host, Text, Busy };
+enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating, Info, Host, Text, Busy, Controls, Remap };
 static Mode g_mode = Mode::Menu;
 static std::vector<Category> g_cats;
 static int g_cat = 0;
@@ -480,14 +631,6 @@ static void init_settings()
          {{L"0", L"Off"}, {L"1", L"On"}}, L"0", false},
         {L"Interface", L"EscQuits", L"Esc closes the game", 0xE711, L"Off keeps a stray Esc from closing the game.",
          {{L"0", L"No"}, {L"1", L"Yes"}}, L"0", false},
-        {L"Controls", L"KeyboardP1", L"Keyboard player", 0xE765,
-         L"Two players on one PC with the keyboard and a controller: make the keyboard player 1 and the "
-         L"controllers players 2 to 4. Applies the next time the game starts.",
-         {{L"0", L"Only without a controller"}, {L"1", L"Always player 1"}}, L"0", true},
-        {L"Controls", L"SwapPlayers", L"Swap players 1 and 2", 0xE8AB,
-         L"Windows decides which controller comes first; if yours is player 2, swap them. "
-         L"Applies the next time the game starts.",
-         {{L"0", L"No"}, {L"1", L"Yes"}}, L"0", true},
     };
     std::vector<std::pair<std::wstring, std::wstring>> themes;
     for (const Theme& t : kThemes) themes.push_back({t.key, t.label});
@@ -512,6 +655,7 @@ static void open_choice(int si)
 }
 
 static void back_to_game();
+static void open_controls();
 static void check_for_updates();
 static void draw_updating();
 
@@ -1341,15 +1485,9 @@ static void build_menu()
             }, [i] { open_choice((int)i); }});
         }
         set.items.push_back({L"Controls", 0xE765, [] {
-            return std::wstring(L"Keyboard and controller buttons");
-        }, [] {
-            message(L"Controls",
-                    L"Keyboard: arrows move, Z = Cross, X = Circle, A = Square, S = Triangle, Q/W = L1/R1, "
-                    L"1/2 = L2/R2, Enter = Start, Tab = Select, 4 = camera zoom.\n"
-                    L"An Xbox controller works as the PS3 pad; each controller is one player (Local Play). "
-                    L"For the keyboard and a controller together, set Keyboard player to Always player 1.\n"
-                    L"In the game: F1 settings, F11 or Alt+Enter fullscreen.");
-        }});
+            return std::wstring(L"Which device each player uses, and the keyboard's keys and each controller's "
+                                L"buttons. In the game: F1 settings, F11 or Alt+Enter fullscreen.");
+        }, open_controls});
         g_cats.insert(g_cats.begin() + 1, set);
     }
     g_cats.push_back({L"System", 0xE770, {
@@ -1925,6 +2063,595 @@ static void draw_busy(float t)
     text(std::wstring(dots, L'•'), f_body, x + 40, y + h - 48, 100, 24);
 }
 
+enum Key { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK, K_X, K_Y };
+
+// ------------------------------------------------------------- controls
+//
+// Settings > Controls: which device each player is, and the keyboard's keys
+// and each controller model's buttons, shown on a PS3 pad (the game's own
+// button symbols). Stored in config.ini: [Controls] Player1..4, [Keyboard]
+// (virtual-key codes in hex) and [Pad <SDL GUID>] (SDL's input names); the
+// game reads them when it starts (src/port_settings.c -> libs/input/cellPad.c).
+
+static const wchar_t* const kPs3Key[20] = {
+    L"UP", L"DOWN", L"LEFT", L"RIGHT", L"CROSS", L"CIRCLE", L"SQUARE", L"TRIANGLE", L"L1", L"R1", L"L2", L"R2",
+    L"L3", L"R3", L"START", L"SELECT", L"RUP", L"RDOWN", L"RLEFT", L"RRIGHT"};
+static const wchar_t* const kPs3Label[20] = {
+    L"D-pad up", L"D-pad down", L"D-pad left", L"D-pad right", L"✕  Cross", L"○  Circle",
+    L"□  Square", L"△  Triangle", L"L1", L"R1", L"L2", L"R2", L"L3  (left stick press)",
+    L"R3  (right stick press)", L"START", L"SELECT", L"Right stick up", L"Right stick down",
+    L"Right stick left", L"Right stick right"};
+static const int kKbDefault[20] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, 'Z', 'X', 'A', 'S', 'Q', 'W', '1', '2',
+                                   '3', '4', VK_RETURN, VK_TAB, 'I', 'K', 'J', 'L'};
+static const char* const kPadDefault[16] = {"dpup", "dpdown", "dpleft", "dpright", "a", "b", "x", "y",
+    "leftshoulder", "rightshoulder", "lefttrigger", "righttrigger", "leftstick", "rightstick", "start", "back"};
+
+static std::string narrow_ascii(const std::wstring& w)
+{
+    std::string s;
+    for (wchar_t c : w) s += (char)c;
+    return s;
+}
+
+static std::wstring ini_str(const std::wstring& sec, const wchar_t* key, const wchar_t* def)
+{
+    wchar_t buf[256] = {};
+    GetPrivateProfileStringW(sec.c_str(), key, def, buf, 256, (g_root + L"\\config.ini").c_str());
+    return buf;
+}
+
+static void ini_put(const std::wstring& sec, const wchar_t* key, const std::wstring& v)
+{
+    WritePrivateProfileStringW(sec.c_str(), key, v.c_str(), (g_root + L"\\config.ini").c_str());
+}
+
+static std::wstring key_name(int vk)
+{
+    if (vk <= 0) return L"(none)";
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    switch (vk) {
+    case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT: case VK_END:
+    case VK_HOME: case VK_INSERT: case VK_DELETE: case VK_DIVIDE: case VK_NUMLOCK: case VK_RCONTROL: case VK_RMENU:
+        sc |= 0x100;
+    }
+    wchar_t b[64];
+    if (sc && GetKeyNameTextW((LONG)(sc << 16), b, 64) > 0) return b;
+    swprintf(b, 64, L"Key %02X", vk);
+    return b;
+}
+
+// What a controller's input is called on that controller (SDL type numbers).
+static std::wstring pad_label(int type, int src)
+{
+    const bool ps = type == 3 || type == 4 || type == 7, sw = type == 5 || (type >= 11 && type <= 13);
+    if (src < 0) return L"(none)";
+    if (src >= sdl::AXIS) {
+        if (src - sdl::AXIS == sdl::TRIGGERLEFT) return ps ? L"L2" : sw ? L"ZL" : L"LT";
+        if (src - sdl::AXIS == sdl::TRIGGERRIGHT) return ps ? L"R2" : sw ? L"ZR" : L"RT";
+        return L"Axis";
+    }
+    switch (src) {
+    case 0: return ps ? L"✕ Cross" : sw ? L"B" : L"A";
+    case 1: return ps ? L"○ Circle" : sw ? L"A" : L"B";
+    case 2: return ps ? L"□ Square" : sw ? L"Y" : L"X";
+    case 3: return ps ? L"△ Triangle" : sw ? L"X" : L"Y";
+    case 4: return ps ? L"Share" : sw ? L"− (minus)" : L"View";
+    case 5: return ps ? L"PS" : sw ? L"Home" : L"Guide";
+    case 6: return ps ? L"Options" : sw ? L"+ (plus)" : L"Menu";
+    case 7: return ps ? L"L3" : L"Left stick press";
+    case 8: return ps ? L"R3" : L"Right stick press";
+    case 9: return ps ? L"L1" : sw ? L"L" : L"LB";
+    case 10: return ps ? L"R1" : sw ? L"R" : L"RB";
+    case 11: return L"D-pad up";
+    case 12: return L"D-pad down";
+    case 13: return L"D-pad left";
+    case 14: return L"D-pad right";
+    case 15: return ps ? L"Mic" : sw ? L"Capture" : L"Share";
+    case 16: case 17: case 18: case 19: return L"Paddle " + std::to_wstring(src - 15);
+    case 20: return L"Touchpad";
+    }
+    return L"Button " + std::to_wstring(src);
+}
+
+struct PadModel { std::string guid; std::wstring name; int type; };
+static std::vector<PadModel> pad_models()   // connected, one per model
+{
+    std::vector<PadModel> v;
+    if (!sdl::ok) return v;
+    sdl::refresh();
+    for (const sdl::Pad& p : sdl::pads) {
+        if (!p.gc) continue;
+        bool seen = false;
+        for (const PadModel& m : v) if (m.guid == p.guid) seen = true;
+        if (!seen) v.push_back({p.guid, p.name, p.type});
+    }
+    return v;
+}
+
+struct PlayerOpt { std::wstring spec, label; };
+static std::vector<PlayerOpt> player_options()
+{
+    std::vector<PlayerOpt> v = {{L"auto", L"Automatic"}, {L"keyboard", L"Keyboard"}};
+    if (sdl::ok) {
+        sdl::refresh();
+        for (int i = 0; i < sdl::MAXPADS; i++) {
+            const sdl::Pad& p = sdl::pads[i];
+            if (!p.gc) continue;
+            int nth = 0, same = 0;
+            for (int j = 0; j < sdl::MAXPADS; j++)
+                if (sdl::pads[j].gc && sdl::pads[j].guid == p.guid) { if (j < i) nth++; same++; }
+            std::wstring label = p.name;
+            if (same > 1) label += L" (" + std::to_wstring(nth + 1) + L")";
+            v.push_back({L"pad:" + widen(p.guid) + L"#" + std::to_wstring(nth), label});
+        }
+    }
+    v.push_back({L"none", L"Nobody"});
+    return v;
+}
+
+static std::wstring player_key(int i) { return L"Player" + std::to_wstring(i + 1); }
+
+static std::wstring player_label(const std::wstring& spec, const std::vector<PlayerOpt>& opts)
+{
+    for (const PlayerOpt& o : opts) if (_wcsicmp(o.spec.c_str(), spec.c_str()) == 0) return o.label;
+    if (spec.rfind(L"pad:", 0) == 0) {   // a controller that isn't connected now
+        std::wstring guid = spec.substr(4, spec.find(L'#') == std::wstring::npos ? std::wstring::npos : spec.find(L'#') - 4);
+        std::wstring name = ini_str(L"Pad " + guid, L"Name", L"A controller");
+        return name + L" (not connected)";
+    }
+    return L"Automatic";
+}
+
+static int g_ctl_sel = 0;
+// The remap screen: the keyboard, or one controller model.
+static bool g_remap_kb = true;
+static PadModel g_remap_pad;
+static int g_remap_sel = 0;
+static bool g_capturing = false, g_capture_armed = false, g_pad_swallow = false;
+static DWORD g_capture_until = 0;
+
+static int remap_rows() { return g_remap_kb ? 20 : 16; }
+static std::wstring remap_section() { return g_remap_kb ? std::wstring(L"Keyboard") : L"Pad " + widen(g_remap_pad.guid); }
+
+// Row i's stored value: a virtual-key code, or an SDL source (-1: none).
+static int remap_value(int i)
+{
+    if (g_remap_kb) {
+        std::wstring v = ini_str(L"Keyboard", kPs3Key[i], L"");
+        return v.empty() ? kKbDefault[i] : (int)wcstol(v.c_str(), nullptr, 16);
+    }
+    std::wstring v = ini_str(remap_section(), kPs3Key[i], L"");
+    return sdl::source_of(v.empty() ? std::string(kPadDefault[i]) : narrow_ascii(v));
+}
+
+static std::wstring remap_value_label(int i)
+{
+    int v = remap_value(i);
+    return g_remap_kb ? key_name(v) : pad_label(g_remap_pad.type, v);
+}
+
+// Give row i the value v; the row that had v takes row i's old one.
+static void remap_assign(int i, int v)
+{
+    int n = remap_rows();
+    std::vector<int> vals(n);
+    for (int k = 0; k < n; k++) vals[k] = remap_value(k);
+    for (int k = 0; k < n; k++) if (k != i && vals[k] == v) vals[k] = vals[i];
+    vals[i] = v;
+    std::wstring sec = remap_section();
+    for (int k = 0; k < n; k++) {
+        wchar_t hex[16];
+        swprintf(hex, 16, L"%02X", vals[k] > 0 ? vals[k] : 0);
+        ini_put(sec, kPs3Key[k], g_remap_kb ? std::wstring(hex) : widen(vals[k] >= 0 ? sdl::source_name(vals[k]) : ""));
+    }
+    if (!g_remap_kb) ini_put(sec, L"Name", g_remap_pad.name);
+}
+
+static void remap_defaults()
+{
+    WritePrivateProfileStringW(remap_section().c_str(), nullptr, nullptr, (g_root + L"\\config.ini").c_str());
+}
+
+static void open_controls()
+{
+    g_ctl_sel = 0;
+    g_mode = Mode::Controls;
+}
+
+static void open_remap(bool kb, const PadModel& m)
+{
+    g_remap_kb = kb;
+    g_remap_pad = m;
+    g_remap_sel = 0;
+    g_capturing = false;
+    g_mode = Mode::Remap;
+}
+
+static void start_capture()
+{
+    g_capturing = true;
+    g_capture_armed = false;            // a controller's button must be let go first
+    g_capture_until = GetTickCount() + 6000;
+}
+
+// The keyboard while a key is being chosen: true when it was taken.
+static bool capture_key(WPARAM vk, LPARAM lp)
+{
+    if (g_mode != Mode::Remap || !g_capturing) return false;
+    if (lp & (1 << 30)) return true;   // auto-repeat of a held key
+    if (vk == VK_ESCAPE) { g_capturing = false; return true; }
+    if (g_remap_kb) {
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_F1 || vk == VK_F11 || vk == VK_LWIN || vk == VK_RWIN)
+            return true;   // the game uses F1/F11; modifiers alone are not keys here
+        remap_assign(g_remap_sel, (int)vk);
+        g_capturing = false;
+    }
+    return true;
+}
+
+// A controller while its button is being chosen (from poll_pad).
+static void capture_pad()
+{
+    int h = sdl::held(g_remap_pad.guid);
+    if ((int)(GetTickCount() - g_capture_until) >= 0) { g_capturing = false; g_pad_swallow = true; return; }
+    if (!g_capture_armed) { if (h < 0) g_capture_armed = true; return; }
+    if (h < 0) return;
+    remap_assign(g_remap_sel, h);
+    g_capturing = false;
+    g_pad_swallow = true;   // the button that was just chosen must not also press OK
+}
+
+static int controls_rows() { return 4 + 1 + (int)pad_models().size(); }
+
+static void controls_change(int dir)
+{
+    if (g_ctl_sel >= 4) return;
+    std::vector<PlayerOpt> opts = player_options();
+    std::wstring cur = ini_str(L"Controls", player_key(g_ctl_sel).c_str(), L"auto");
+    int at = -1;
+    for (size_t i = 0; i < opts.size(); ++i) if (_wcsicmp(opts[i].spec.c_str(), cur.c_str()) == 0) at = (int)i;
+    at = at < 0 ? 0 : (at + dir + (int)opts.size()) % (int)opts.size();
+    ini_put(L"Controls", player_key(g_ctl_sel).c_str(), opts[at].spec);
+    // The per-player choice replaces the old two settings.
+    ini_put(L"Controls", L"KeyboardP1", L"0");
+    ini_put(L"Controls", L"SwapPlayers", L"0");
+}
+
+static void controls_key(Key k)
+{
+    int n = controls_rows();
+    if (k == K_UP && g_ctl_sel > 0) g_ctl_sel--;
+    else if (k == K_DOWN && g_ctl_sel + 1 < n) g_ctl_sel++;
+    else if (k == K_LEFT) controls_change(-1);
+    else if (k == K_RIGHT) controls_change(1);
+    else if (k == K_BACK) g_mode = Mode::Menu;
+    else if (k == K_OK) {
+        if (g_ctl_sel < 4) controls_change(1);
+        else if (g_ctl_sel == 4) open_remap(true, {});
+        else {
+            std::vector<PadModel> ms = pad_models();
+            if (g_ctl_sel - 5 < (int)ms.size()) open_remap(false, ms[g_ctl_sel - 5]);
+        }
+    }
+}
+
+static void remap_key(Key k)
+{
+    if (g_capturing) return;
+    int n = remap_rows() + 1;   // + "Restore the defaults"
+    if (k == K_UP && g_remap_sel > 0) g_remap_sel--;
+    else if (k == K_DOWN && g_remap_sel + 1 < n) g_remap_sel++;
+    else if (k == K_BACK || k == K_LEFT) g_mode = Mode::Controls;
+    else if (k == K_OK) {
+        if (g_remap_sel == remap_rows()) remap_defaults();
+        else start_capture();
+    }
+}
+
+// A PS3-style pad (a generic drawing, the game's button symbols), centred on
+// (cx, cy), with PS3 input `hi` (kPs3Key's order) lit.
+static void draw_ps3_pad(float cx, float cy, int hi)
+{
+    auto P = [&](float x, float y) { return D2D1::Point2F(cx + x, cy + y); };
+    auto lit_color = [&](float a) {
+        color(std::min(1.0f, T->tint.r + 0.08f), std::min(1.0f, T->tint.g + 0.08f), std::min(1.0f, T->tint.b + 0.08f), a);
+    };
+    auto glow = [&](D2D1_ELLIPSE e) {   // a soft halo behind a lit button
+        for (int i = 3; i >= 1; --i) {
+            lit_color(0.10f);
+            g_rt->FillEllipse(D2D1::Ellipse(e.point, e.radiusX + i * 6.0f, e.radiusY + i * 6.0f), g_brush);
+        }
+    };
+    auto vgrad = [&](float y0, float y1, D2D1_COLOR_F top, D2D1_COLOR_F bottom) {
+        D2D1_GRADIENT_STOP st[2] = {{0, top}, {1, bottom}};
+        ID2D1GradientStopCollection* sc = nullptr;
+        ID2D1LinearGradientBrush* b = nullptr;
+        g_rt->CreateGradientStopCollection(st, 2, &sc);
+        g_rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(P(0, y0), P(0, y1)), sc, &b);
+        sc->Release();
+        return b;
+    };
+
+    // Shoulder buttons, behind the body: L2/R2 further back, L1/R1 in front.
+    struct Sh { int k; float x0, y0, x1, y1; const wchar_t* t; } sh[] = {
+        {10, -206, -154, -118, -124, L"L2"}, {11, 118, -154, 206, -124, L"R2"},
+        {8, -214, -126, -104, -92, L"L1"}, {9, 104, -126, 214, -92, L"R1"}};
+    for (const Sh& b : sh) {
+        D2D1_ROUNDED_RECT r = D2D1::RoundedRect(D2D1::RectF(cx + b.x0, cy + b.y0, cx + b.x1, cy + b.y1), 10, 10);
+        if (hi == b.k) {
+            lit_color(0.25f);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.rect.left - 6, r.rect.top - 6, r.rect.right + 6, r.rect.bottom + 6), 14, 14), g_brush);
+            lit_color(0.95f);
+        } else {
+            color(0.15f, 0.15f, 0.17f);
+        }
+        g_rt->FillRoundedRectangle(r, g_brush);
+        color(1, 1, 1, 0.16f);
+        g_rt->DrawRoundedRectangle(r, g_brush, 1.2f);
+        color(1, 1, 1, hi == b.k ? 1.0f : 0.7f);
+        g_rt->DrawText(b.t, (UINT32)wcslen(b.t), f_cat, D2D1::RectF(cx + b.x0, cy + b.y0 + 2, cx + b.x1, cy + b.y0 + 24), g_brush);
+    }
+
+    // The body: one outline with both handles.
+    ID2D1PathGeometry* body = nullptr;
+    g_d2d->CreatePathGeometry(&body);
+    ID2D1GeometrySink* k = nullptr;
+    body->Open(&k);
+    auto bez = [&](float x1, float y1, float x2, float y2, float x3, float y3) {
+        k->AddBezier(D2D1::BezierSegment(P(x1, y1), P(x2, y2), P(x3, y3)));
+    };
+    k->BeginFigure(P(-150, -98), D2D1_FIGURE_BEGIN_FILLED);
+    bez(-60, -110, 60, -110, 150, -98);
+    bez(205, -96, 232, -62, 234, -12);
+    bez(238, 62, 228, 142, 188, 164);
+    bez(160, 178, 128, 168, 116, 142);
+    bez(100, 104, 88, 74, 58, 66);
+    bez(20, 58, -20, 58, -58, 66);
+    bez(-88, 74, -100, 104, -116, 142);
+    bez(-128, 168, -160, 178, -188, 164);
+    bez(-228, 142, -238, 62, -234, -12);
+    bez(-232, -62, -205, -96, -150, -98);
+    k->EndFigure(D2D1_FIGURE_END_CLOSED);
+    k->Close();
+    k->Release();
+    ID2D1LinearGradientBrush* bodyb = vgrad(-110, 175, D2D1::ColorF(0.24f, 0.24f, 0.27f), D2D1::ColorF(0.07f, 0.07f, 0.08f));
+    g_rt->FillGeometry(body, bodyb);
+    bodyb->Release();
+    color(1, 1, 1, 0.20f);
+    g_rt->DrawGeometry(body, g_brush, 1.5f);
+    body->Release();
+
+    // Recesses for the d-pad and the face buttons.
+    for (float x : {-150.0f, 150.0f}) {
+        color(0, 0, 0, 0.32f);
+        g_rt->FillEllipse(D2D1::Ellipse(P(x, -26), 62, 62), g_brush);
+        color(1, 1, 1, 0.06f);
+        g_rt->DrawEllipse(D2D1::Ellipse(P(x, -26), 62, 62), g_brush, 1.2f);
+    }
+
+    // D-pad: four arms around a centre, each with an arrow.
+    {
+        const float dx = -150, dy = -26, half = 14, len = 44;
+        struct Arm { int k; float x0, y0, x1, y1, ax, ay; } arms[] = {
+            {0, -half, -len, half, -half + 2, 0, -1}, {1, -half, half - 2, half, len, 0, 1},
+            {2, -len, -half, -half + 2, half, -1, 0}, {3, half - 2, -half, len, half, 1, 0}};
+        color(0.17f, 0.17f, 0.19f);
+        g_rt->FillRectangle(D2D1::RectF(cx + dx - half, cy + dy - half, cx + dx + half, cy + dy + half), g_brush);
+        for (const Arm& a : arms) {
+            D2D1_ROUNDED_RECT r = D2D1::RoundedRect(D2D1::RectF(cx + dx + a.x0, cy + dy + a.y0, cx + dx + a.x1, cy + dy + a.y1), 5, 5);
+            if (hi == a.k) {
+                lit_color(0.25f);
+                g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.rect.left - 5, r.rect.top - 5, r.rect.right + 5, r.rect.bottom + 5), 9, 9), g_brush);
+                lit_color(0.95f);
+            } else {
+                color(0.17f, 0.17f, 0.19f);
+            }
+            g_rt->FillRoundedRectangle(r, g_brush);
+            color(1, 1, 1, 0.12f);
+            g_rt->DrawRoundedRectangle(r, g_brush, 1);
+            // the arrow, a small triangle pointing out
+            float mx = cx + dx + a.ax * (len - 13), my = cy + dy + a.ay * (len - 13);
+            float px = -a.ay, py = a.ax;   // perpendicular
+            color(1, 1, 1, hi == a.k ? 1.0f : 0.45f);
+            D2D1_POINT_2F t0 = D2D1::Point2F(mx + a.ax * 6, my + a.ay * 6);
+            D2D1_POINT_2F t1 = D2D1::Point2F(mx - a.ax * 3 + px * 6, my - a.ay * 3 + py * 6);
+            D2D1_POINT_2F t2 = D2D1::Point2F(mx - a.ax * 3 - px * 6, my - a.ay * 3 - py * 6);
+            g_rt->DrawLine(t0, t1, g_brush, 2);
+            g_rt->DrawLine(t1, t2, g_brush, 2);
+            g_rt->DrawLine(t2, t0, g_brush, 2);
+        }
+    }
+
+    // Face buttons: triangle, circle, cross, square.
+    {
+        const float fx = 150, fy = -26, off = 36, rad = 19;
+        struct Face { int k; float x, y; float r, g, b; } fb[] = {
+            {7, 0, -off, 0.35f, 0.85f, 0.68f}, {5, off, 0, 0.96f, 0.38f, 0.40f},
+            {4, 0, off, 0.50f, 0.66f, 1.0f}, {6, -off, 0, 0.96f, 0.58f, 0.86f}};
+        for (const Face& b : fb) {
+            D2D1_ELLIPSE e = D2D1::Ellipse(P(fx + b.x, fy + b.y), rad, rad);
+            bool on = hi == b.k;
+            if (on) { glow(e); lit_color(0.95f); g_rt->FillEllipse(e, g_brush); }
+            else {
+                ID2D1LinearGradientBrush* gb = vgrad(fy + b.y - rad, fy + b.y + rad,
+                                                     D2D1::ColorF(0.22f, 0.22f, 0.25f), D2D1::ColorF(0.10f, 0.10f, 0.12f));
+                g_rt->FillEllipse(e, gb);
+                gb->Release();
+            }
+            color(1, 1, 1, 0.14f);
+            g_rt->DrawEllipse(e, g_brush, 1.2f);
+            if (on) color(1, 1, 1); else color(b.r, b.g, b.b);
+            float x = e.point.x, y = e.point.y;
+            if (b.k == 7) {
+                D2D1_POINT_2F a = D2D1::Point2F(x, y - 9), c = D2D1::Point2F(x - 9, y + 6), d = D2D1::Point2F(x + 9, y + 6);
+                g_rt->DrawLine(a, c, g_brush, 2.2f); g_rt->DrawLine(c, d, g_brush, 2.2f); g_rt->DrawLine(d, a, g_brush, 2.2f);
+            } else if (b.k == 5) {
+                g_rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), 8.5f, 8.5f), g_brush, 2.2f);
+            } else if (b.k == 4) {
+                g_rt->DrawLine(D2D1::Point2F(x - 8, y - 8), D2D1::Point2F(x + 8, y + 8), g_brush, 2.2f);
+                g_rt->DrawLine(D2D1::Point2F(x + 8, y - 8), D2D1::Point2F(x - 8, y + 8), g_brush, 2.2f);
+            } else {
+                g_rt->DrawRectangle(D2D1::RectF(x - 8, y - 8, x + 8, y + 8), g_brush, 2.2f);
+            }
+        }
+    }
+
+    // SELECT and START, and the PS button between them.
+    {
+        struct Small { int k; float x; const wchar_t* t; } sm[] = {{15, -46, L"SELECT"}, {14, 46, L"START"}};
+        for (const Small& b : sm) {
+            D2D1_ROUNDED_RECT r = D2D1::RoundedRect(D2D1::RectF(cx + b.x - 16, cy - 40, cx + b.x + 16, cy - 30), 5, 5);
+            if (hi == b.k) {
+                lit_color(0.25f);
+                g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.rect.left - 6, r.rect.top - 6, r.rect.right + 6, r.rect.bottom + 6), 9, 9), g_brush);
+                lit_color(0.95f);
+            } else {
+                color(0.13f, 0.13f, 0.15f);
+            }
+            g_rt->FillRoundedRectangle(r, g_brush);
+            color(1, 1, 1, 0.18f);
+            g_rt->DrawRoundedRectangle(r, g_brush, 1);
+            color(1, 1, 1, hi == b.k ? 1.0f : 0.5f);
+            g_rt->DrawText(b.t, (UINT32)wcslen(b.t), f_small, D2D1::RectF(cx + b.x - 30, cy - 62, cx + b.x + 40, cy - 44), g_brush);
+        }
+        D2D1_ELLIPSE ps = D2D1::Ellipse(P(0, -2), 15, 15);
+        color(0.10f, 0.10f, 0.12f);
+        g_rt->FillEllipse(ps, g_brush);
+        color(1, 1, 1, 0.22f);
+        g_rt->DrawEllipse(ps, g_brush, 1.2f);
+        color(1, 1, 1, 0.45f);
+        g_rt->DrawText(L"PS", 2, f_small, D2D1::RectF(cx - 9, cy - 12, cx + 14, cy + 8), g_brush);
+    }
+
+    // Sticks: a well, a domed cap and its grip ring. The right one is also lit
+    // for its four directions, with an arrow.
+    {
+        struct Stick { int k; float x; bool right; } st[] = {{12, -66, false}, {13, 66, true}};
+        for (const Stick& b : st) {
+            const float sy = 34;
+            bool on = hi == b.k || (b.right && hi >= 16);
+            D2D1_ELLIPSE well = D2D1::Ellipse(P(b.x, sy), 33, 33), cap = D2D1::Ellipse(P(b.x, sy), 25, 25);
+            color(0.04f, 0.04f, 0.05f);
+            g_rt->FillEllipse(well, g_brush);
+            if (on) { glow(cap); lit_color(0.95f); g_rt->FillEllipse(cap, g_brush); }
+            else {
+                ID2D1LinearGradientBrush* gb = vgrad(sy - 25, sy + 25, D2D1::ColorF(0.27f, 0.27f, 0.30f), D2D1::ColorF(0.11f, 0.11f, 0.13f));
+                g_rt->FillEllipse(cap, gb);
+                gb->Release();
+            }
+            color(1, 1, 1, 0.16f);
+            g_rt->DrawEllipse(cap, g_brush, 1.2f);
+            color(0, 0, 0, 0.35f);
+            g_rt->DrawEllipse(D2D1::Ellipse(P(b.x, sy), 16, 16), g_brush, 2.5f);
+            color(1, 1, 1, 0.7f);
+            g_rt->DrawText(b.right ? L"R3" : L"L3", 2, f_small, D2D1::RectF(cx + b.x - 9, cy + sy + 36, cx + b.x + 20, cy + sy + 56), g_brush);
+            if (b.right && hi >= 16) {
+                float ax = hi == 18 ? -1.0f : hi == 19 ? 1.0f : 0.0f, ay = hi == 16 ? -1.0f : hi == 17 ? 1.0f : 0.0f;
+                D2D1_POINT_2F a0 = P(b.x + ax * 30, sy + ay * 30), a1 = P(b.x + ax * 54, sy + ay * 54);
+                color(1, 1, 1);
+                g_rt->DrawLine(a0, a1, g_brush, 3);
+                float px = -ay, py = ax;
+                g_rt->DrawLine(a1, D2D1::Point2F(a1.x - ax * 9 + px * 7, a1.y - ay * 9 + py * 7), g_brush, 3);
+                g_rt->DrawLine(a1, D2D1::Point2F(a1.x - ax * 9 - px * 7, a1.y - ay * 9 - py * 7), g_brush, 3);
+            }
+        }
+    }
+}
+
+static void draw_controls()
+{
+    float x = 170, y = 70, w = 940, h = 580;
+    dim(0.55f);
+    panel(x, y, w, h);
+    color(1, 1, 1);
+    text(L"Controls", f_h1, x + 44, y + 30, w - 88, 36);
+    std::vector<PlayerOpt> opts = player_options();
+    std::vector<PadModel> ms = pad_models();
+    int n = 5 + (int)ms.size();
+    if (g_ctl_sel >= n) g_ctl_sel = n - 1;
+    float row = 44, ry = y + 86;
+    for (int i = 0; i < n; ++i, ry += row) {
+        if (i == 4) ry += 14;   // a gap between the players and the devices
+        bool sel = i == g_ctl_sel;
+        if (sel) {
+            color(1, 1, 1, 0.12f);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 30, ry - 4, x + w - 30, ry + row - 8), 8, 8), g_brush);
+        }
+        std::wstring label, value;
+        if (i < 4) {
+            label = L"Player " + std::to_wstring(i + 1);
+            value = player_label(ini_str(L"Controls", player_key(i).c_str(), L"auto"), opts);
+            if (sel) value = L"‹   " + value + L"   ›";
+        } else if (i == 4) {
+            label = L"Keyboard keys";
+            value = L"Change";
+        } else {
+            label = ms[i - 5].name + L" buttons";
+            value = L"Change";
+        }
+        color(1, 1, 1, sel ? 1.0f : 0.75f);
+        text(label, f_body, x + 50, ry + 4, 420, 28);
+        if (sel) accent(1); else color(1, 1, 1, 0.6f);
+        text(value, f_body, x + 470, ry + 4, w - 520, 28);
+    }
+    color(1, 1, 1, 0.7f);
+    std::wstring help;
+    if (g_ctl_sel < 4)
+        help = L"Automatic: each controller is one player in the order Windows lists them, and the keyboard is "
+               L"player 1 while no controller is connected. Pick the keyboard or a particular controller to fix "
+               L"who is who, for example with several controllers connected.";
+    else if (g_ctl_sel == 4)
+        help = L"Which key is each button of the PS3 pad.";
+    else
+        help = L"Which button of this controller is each button of the PS3 pad. Every controller of this model uses it.";
+    if (!sdl::ok) help += L" (SDL2.dll is missing beside the launcher, so only Xbox controllers are listed.)";
+    text(help, f_small, x + 50, y + h - 112, w - 100, 60);
+    accent(0.9f);
+    text(L"← →  Change      Enter / A  Choose      Esc / B  Back      Changes apply the next time the game starts.",
+         f_small, x + 50, y + h - 46, w - 100, 24);
+}
+
+static void draw_remap()
+{
+    float x = 40, y = 30, w = 1200, h = 660;
+    dim(0.6f);
+    panel(x, y, w, h);
+    color(1, 1, 1);
+    text(g_remap_kb ? L"Keyboard keys" : g_remap_pad.name + L" buttons", f_h1, x + 44, y + 26, w - 88, 36);
+    int n = remap_rows();
+    draw_ps3_pad(x + 300, y + 330, g_remap_sel < n ? g_remap_sel : -1);
+    float lx = x + 620, lw = w - 660, row = 24.5f, ry = y + 80;
+    for (int i = 0; i <= n; ++i, ry += row) {
+        bool sel = i == g_remap_sel;
+        if (sel) {
+            color(1, 1, 1, g_capturing ? 0.22f : 0.12f);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(lx - 10, ry - 1, lx + lw, ry + row - 1), 6, 6), g_brush);
+        }
+        if (i == n) {
+            color(1, 1, 1, sel ? 1.0f : 0.7f);
+            text(L"Restore the defaults", f_small, lx, ry + 2, lw, 22);
+            break;
+        }
+        color(1, 1, 1, sel ? 1.0f : 0.72f);
+        text(kPs3Label[i], f_small, lx, ry + 2, 250, 22);
+        if (sel && g_capturing) accent(1); else color(1, 1, 1, sel ? 1.0f : 0.6f);
+        text(sel && g_capturing ? std::wstring(L"Press...") : remap_value_label(i), f_small, lx + 260, ry + 2, lw - 260, 22);
+    }
+    color(1, 1, 1, 0.8f);
+    std::wstring hint;
+    if (g_capturing)
+        hint = g_remap_kb ? L"Press the key for " + std::wstring(kPs3Label[g_remap_sel]) + L".   Esc cancels."
+                          : L"Press the button on the controller for " + std::wstring(kPs3Label[g_remap_sel]) +
+                                L".   Esc cancels; after 6 seconds it gives up.";
+    else
+        hint = L"Pick a button of the PS3 pad, then press the " +
+               std::wstring(g_remap_kb ? L"key" : L"button") + L" you want for it. If another button had it, the two swap.";
+    text(hint, f_body, x + 60, y + 540, 520, 60);
+    accent(0.9f);
+    text(L"↑ ↓  Choose      Enter / A  Change      Esc / B  Back      Changes apply the next time the game starts.",
+         f_small, x + 44, y + h - 42, w - 88, 24);
+}
+
 static void render()
 {
     create_target();
@@ -1983,17 +2710,19 @@ static void render()
         if (g_mode == Mode::Host) draw_host();
         if (g_mode == Mode::Text) draw_text_entry(t);
         if (g_mode == Mode::Busy) draw_busy(t);
+        if (g_mode == Mode::Controls) draw_controls();
+        if (g_mode == Mode::Remap) draw_remap();
     }
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) release_target();
 }
 
 // ------------------------------------------------------------- input
 
-enum Key { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK, K_X, K_Y };
-
 static void on_key(Key k)
 {
     if (g_mode == Mode::Updating || g_mode == Mode::Busy) return;   // these finish on their own
+    if (g_mode == Mode::Controls) { controls_key(k); return; }
+    if (g_mode == Mode::Remap) { remap_key(k); return; }
     if (g_mode == Mode::Info) {
         if (k == K_LEFT && g_info_page > 0) g_info_page--;
         else if ((k == K_RIGHT || k == K_OK) && g_info_page + 1 < (int)g_info.size()) g_info_page++;
@@ -2519,19 +3248,25 @@ static void apply_update()
             before = tree_hash(saves);
         }
 
-        // 4. The new files over the install. The running launcher is renamed
-        // out of the way (Windows lets a running exe be renamed, not replaced).
+        // 4. The new files over the install. The running launcher and the
+        // SDL2.dll it has loaded are renamed out of the way (Windows lets a
+        // file in use be renamed, not replaced).
         update_status(L"Copying the new version");
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
-        std::wstring self_old = std::wstring(self) + L".old";
-        DeleteFileW(self_old.c_str());
-        MoveFileW(self, self_old.c_str());
+        std::wstring dir(self);
+        dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+        const std::wstring in_use[] = {self, dir + L"SDL2.dll"};
+        for (const std::wstring& f : in_use) {
+            DeleteFileW((f + L".old").c_str());
+            if (file_exists(f)) MoveFileW(f.c_str(), (f + L".old").c_str());
+        }
         static const std::vector<std::wstring> keep = {
             L"gamedata", L"save-backups", L"licenses", L"dlc", L"game", L"build-mingw", L"cache", L"out",
             L"config.ini", L"launcher.ini"};
         int failed = copy_over(src, g_root, keep);
-        if (!file_exists(self)) MoveFileW(self_old.c_str(), self);   // the copy did not bring one: keep ours
+        for (const std::wstring& f : in_use)   // the copy did not bring one: keep ours
+            if (!file_exists(f)) MoveFileW((f + L".old").c_str(), f.c_str());
         if (failed) { update_fail(std::to_wstring(failed) + L" files could not be replaced. Close the game and try again."); return; }
 
         // 5. The saves must be exactly as before; if not, put the backup back.
@@ -2655,19 +3390,37 @@ static void poll_install()
 typedef DWORD(WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
 static XInputGetStateFn g_xget = nullptr;
 
+
 static void poll_pad()
 {
     static WORD prev = 0;
     static DWORD repeat_at = 0;
-    if (!g_xget) return;
-    XINPUT_STATE st{};
-    if (g_xget(0, &st) != ERROR_SUCCESS) { prev = 0; return; }
-    WORD b = st.Gamepad.wButtons;
+    WORD b = 0;
+    SHORT lx = 0, ly = 0;
+    if (g_mode == Mode::Remap && g_capturing) {
+        if (!g_remap_kb && sdl::ok) capture_pad();
+        return;
+    }
+    if (sdl::ok) {
+        if (!sdl::read(b, lx, ly)) { prev = 0; return; }
+    } else {
+        if (!g_xget) return;
+        XINPUT_STATE st{};
+        if (g_xget(0, &st) != ERROR_SUCCESS) { prev = 0; return; }
+        b = st.Gamepad.wButtons;
+        lx = st.Gamepad.sThumbLX;
+        ly = st.Gamepad.sThumbLY;
+    }
     const SHORT dz = 16000;
-    if (st.Gamepad.sThumbLX < -dz) b |= XINPUT_GAMEPAD_DPAD_LEFT;
-    if (st.Gamepad.sThumbLX > dz) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
-    if (st.Gamepad.sThumbLY > dz) b |= XINPUT_GAMEPAD_DPAD_UP;
-    if (st.Gamepad.sThumbLY < -dz) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+    if (lx < -dz) b |= XINPUT_GAMEPAD_DPAD_LEFT;
+    if (lx > dz) b |= XINPUT_GAMEPAD_DPAD_RIGHT;
+    if (ly > dz) b |= XINPUT_GAMEPAD_DPAD_UP;
+    if (ly < -dz) b |= XINPUT_GAMEPAD_DPAD_DOWN;
+    if (g_pad_swallow) {   // until the button chosen for a remap is let go
+        if (!(b & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X | XINPUT_GAMEPAD_Y))) g_pad_swallow = false;
+        prev = b;
+        return;
+    }
     WORD pressed = b & ~prev;
     const WORD dirs = XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN;
     DWORD now = GetTickCount();
@@ -2701,6 +3454,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (g_rt) g_rt->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
         return 0;
     case WM_KEYDOWN:
+        if (capture_key(wp, lp)) return 0;
         if (g_mode == Mode::Text) {   // typing: the letters arrive as WM_CHAR
             if (wp == VK_RETURN) on_key(K_OK);
             else if (wp == VK_ESCAPE) on_key(K_BACK);
@@ -2785,7 +3539,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show)
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
         DeleteFileW((std::wstring(self) + L".old").c_str());
+        std::wstring dir(self);
+        DeleteFileW((dir.substr(0, dir.find_last_of(L"\\/") + 1) + L"SDL2.dll.old").c_str());
     }
+    sdl::load();
     if (HMODULE x = LoadLibraryW(L"xinput1_4.dll")) g_xget = (XInputGetStateFn)GetProcAddress(x, "XInputGetState");
 
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d);

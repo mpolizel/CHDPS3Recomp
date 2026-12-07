@@ -284,6 +284,21 @@ if(WIN32)
         # one captures it.
         set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)
     endif()
+
+    # Controllers through SDL2 instead of XInput: XInput only sees Xbox-style
+    # pads, SDL2 also DualShock 4, DualSense, Switch Pro and most generic ones.
+    # tools/install.py unpacks SDL2's MinGW package beside the compiler; its
+    # SDL2.dll is copied next to the exe.
+    set(CHD_SDL2_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cache/toolchain/SDL2-2.32.10/x86_64-w64-mingw32")
+    find_package(SDL2 2.32 REQUIRED CONFIG PATHS "${CHD_SDL2_DIR}/lib/cmake/SDL2" NO_DEFAULT_PATH)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_USE_SDL2)
+    target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
+    # cellPad.c includes <SDL2/SDL.h>; the target only names include/SDL2.
+    target_include_directories(ps3recomp_runtime PRIVATE "${CHD_SDL2_DIR}/include")
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CHD_SDL2_DIR}/bin/SDL2.dll" "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+        COMMENT "Copying SDL2.dll next to the game")
 endif()
 
 # ---------------------------------------------------------------------------
