@@ -38,7 +38,7 @@ Nothing else needs to be installed: the package carries its own Python, and the 
 
 In the launcher, under **Installation**, choose your game package, then **Install**. For the full game, add your `.rap` under **Licences**. When it's done, **Game → Play** starts it.
 
-The launcher's menu is inspired by the PS3's, with its own art. It runs with keyboard, controller (XInput) or mouse, shows the installation's progress, and comes back when the game closes. Once the game is installed, **Play** shows the game's own icon, and while it is selected the game's background fills the screen, as on the PS3. Both are read from your installed copy (`game/base/C00` with the full licence, `game/base` for the trial); to use other pictures, put `art/cover.png` (320 x 176) and `art/background.png` (1920 x 1080) in the install folder. **Settings > Color scheme** changes the menu's colours, or lets them change each month like the PS3's. The source is [launcher/launcher.cpp](launcher/launcher.cpp). `build_launcher.bat` builds it with the portable toolchain; the release ships it built, since it holds no game code.
+The launcher's menu is inspired by the PS3's, with its own art. It runs with keyboard, controller (XInput) or mouse, shows the installation's progress, and comes back when the game closes. Once the game is installed, **Play** shows the game's own icon, and while it is selected the game's background fills the screen and, a moment later, the game's title music plays, as the PS3 plays a game's SND0. The music is the game's own track (`USRDIR/data/sound/bgm_001/title_dhd.msf`, ATRAC3), decoded from your installed copy with ps3recomp's ATRAC3 decoder (FFmpeg's, LGPL-2.1, in `ext/ps3recomp/third_party/at3_standalone`); it loops seamlessly, follows the Volume setting, fades out when you move off Play or the launcher loses the focus, and **Settings > Sound > Menu music** turns it off. Both are read from your installed copy (`game/base/C00` with the full licence, `game/base` for the trial); to use other pictures, put `art/cover.png` (320 x 176) and `art/background.png` (1920 x 1080) in the install folder. **Settings > Color scheme** changes the menu's colours, or lets them change each month like the PS3's. The source is [launcher/launcher.cpp](launcher/launcher.cpp). `build_launcher.bat` builds it with the portable toolchain; the release ships it built, since it holds no game code.
 
 ### DLC
 
@@ -70,7 +70,16 @@ Once it's done, open `build-mingw\CHDPS3Recomp.exe` to play. It needs no argumen
 
 ## Updates
 
-In the launcher, choose **System > Check for updates**. It asks GitHub for the latest release. When that release is newer, and you agree, the update runs in these steps:
+When the launcher opens it asks GitHub, in the background, whether there is a newer release. If there is, a notification slides in at the top right, as on the PS3, and a dot stays on **System** (no internet: nothing is shown). **Settings > Interface > Check for updates at start** turns the check off.
+
+**System > Check for updates** then shows **What's new**: the release notes of every version since yours, newest first, wrapped to the screen and scrolled with ↑ ↓ (the notes' install instructions are left out). Choose:
+- **Update now**: the update below.
+- **Later**: nothing changes; the notification comes back the next time the launcher opens.
+- **Skip this version**: no more notifications for that version (`launcher.ini`, `[Update] Skip`); the next one is announced as usual, and **Check for updates** still offers the skipped one.
+
+`CHD_UPDATE_TEST_JSON=<file>` makes the launcher read a release list (GitHub's `/releases` JSON) from that file instead of GitHub, to test the notification and What's new.
+
+The update runs in these steps:
 1. It downloads the release.
 2. It copies your saves to `save-backups\<date>_before_<version>\`. Those copies are never deleted.
 3. It lays the new files over the install.
@@ -127,7 +136,7 @@ Windows Defender's machine-learning check may flag an unsigned `CHDLauncher.exe`
 
 ## Settings
 
-Open them in the launcher under **Settings**, or press **F1** in the game to open them over it, with **Back to game** at the top. They are saved in `config.ini` in the game's folder.
+Open them in the launcher under **Settings** (grouped as on the PS3 into **Display**, **Sound**, **Interface** and **Controls**, each setting with its current value beside it), or press **F1** in the game to open them over it, with **Back to game** at the top. They are saved in `config.ini` in the game's folder.
 
 | Setting | Choices | Takes effect |
 |---|---|---|
@@ -135,6 +144,7 @@ Open them in the launcher under **Settings**, or press **F1** in the game to ope
 | Fullscreen picture | Keep the game's shape (black bars on ultrawide or 16:10), Stretch | right away |
 | Window size | 1280x720, 1600x900, 1920x1080, 2560x1440 | right away |
 | Volume | 0 to 100% | right away (the game's session in Windows' mixer) |
+| Menu music | On, Off | right away (the launcher's music on Play, see above) |
 | Resolution | 3840x2160 (4K, sharp), 2560x1440, 1920x1080 (default), 1280x720 | next start |
 | VSync | On, Off | next start |
 | Show FPS | Off, On (in the title) | right away |
@@ -153,9 +163,24 @@ While the settings are open over the game, the controller doesn't reach the game
 
 ### Online play
 
-**Online** in the launcher plays the game's Online Play (Co-op and Survival, up to 6 players) without PSN. One player chooses **Host a game**: the launcher runs a small matchmaking server ([psnr](https://github.com/sp00nznet/psnr), in `online\`), shows the address to give friends, asks Windows Firewall to let the server and the game in, and asks the router to forward the ports (UPnP). The others choose **Join a friend** and type only the host's IP address. In the game the host picks Co-op Mode or Survival Mode and **Create a Team**; the others pick the same mode and **Quick Match**. Then **Finalize Team**, everyone chooses **Ready**, and the host chooses **Start the Game**.
+**Online** in the launcher plays the game's Online Play (Co-op and Survival, up to 6 players) without PSN, in two ways: **RPCN**, a public server where anyone can meet, and **Direct connection**, where one player hosts.
 
-If the router doesn't do UPnP, the host forwards TCP and UDP 36100 and UDP 3658 to their PC. Behind CGNAT, use a VPN such as Tailscale or ZeroTier and give friends the VPN address. Every player needs the same version and a different name (**Online > Your online name**). **Online > How online play works** has the details.
+#### RPCN
+
+[RPCN](https://github.com/RipleyTom/rpcn) is the free PSN stand-in made for the RPCS3 emulator. In **Online > RPCN > Account**, **Create a new account** (a name, a password and your email; RPCN emails a token, which the launcher asks for at the first login) or **Log in** with an account you already have, from RPCS3 for example. Then **Online > RPCN > Play online** starts the game logged in, and in the game's Online Play one player chooses **Create a Team** and the others **Quick Match** or pick it from the list. No hosting, no addresses and, in most homes, no router changes: the server only puts players together, and the PCs then open the way to each other (UDP 3658). If players can't connect, allow the game in **Online > RPCN > Windows Firewall**; behind CGNAT use Direct connection over a VPN.
+
+- The RPCN name is the player's name in the game.
+- Rooms are kept under a communication ID of their own (`NPWR01823_99`), so players of this port and players on RPCS3 don't see each other's teams.
+- The password and the token are stored in `launcher.ini` (`[RPCN]`), encrypted with Windows DPAPI: only your Windows account can read them. **Forget this account** removes them.
+- **Online > RPCN > Server** changes the server (default `np.rpcs3.net`), for a private RPCN server, for example.
+
+For the game itself the launcher sets `PS3_NET_ONLINE=1`, `RPCN_SERVER=host[:port]` (port 31313 by default), `RPCN_USER`, `RPCN_PASSWORD` and, when there is one, `RPCN_TOKEN`; the game removes the password from its environment once read. The client is `libs/network/rpcn/` in the ps3recomp patch: it speaks RPCN's protocol (TLS through SChannel, protobuf bodies) and turns the matchmaking requests ps3recomp's sceNpMatching2 already sends to psnr into RPCN commands, so the game doesn't know which server it is on. RPCN has no relay and no scoreboards.
+
+#### Direct connection
+
+One player chooses **Online > Direct connection > Host a game**: the launcher runs a small matchmaking server ([psnr](https://github.com/sp00nznet/psnr), in `online\`), shows the address to give friends, asks Windows Firewall to let the server and the game in, and asks the router to forward the ports (UPnP). The others choose **Join a friend** and type only the host's IP address. In the game the host picks Co-op Mode or Survival Mode and **Create a Team**; the others pick the same mode and **Quick Match**. Then **Finalize Team**, everyone chooses **Ready**, and the host chooses **Start the Game**.
+
+If the router doesn't do UPnP, the host forwards TCP and UDP 36100 and UDP 3658 to their PC. Behind CGNAT, use a VPN such as Tailscale or ZeroTier and give friends the VPN address. Every player needs the same version and a different name (**Online > Direct connection > Your online name**). **Online > Direct connection > How it works** has the details.
 
 ### Importing a save
 
@@ -307,6 +332,7 @@ Keyboard: Enter = Start, Tab = Select, arrows = D-pad/left stick, Z = Cross (con
   - culling honours SHADER_WINDOW origin: with origin bottom the front face is flipped (the menu's 3D book pages were culled as back faces).
   - diagnostics: `RSX_CAP_ALPHA=1` (capture alpha), `RSX_DBG_VTX=<tex offset>` (dump quad vertices), `TEX_ALIAS_OPAQUE=1`.
   - `SPU_NULL_CALL_RETURN=1`: an SPU call through a null function pointer returns 0 instead of stopping the SPU.
+  - online: psnr matchmaking for sceNpMatching2 and signaling, and an RPCN client (`libs/network/rpcn/`, new files: when regenerating the patch, `git -C ext/ps3recomp add -N libs/network/rpcn` first so `git diff` includes them).
 - [stubs.cpp](stubs.cpp): finds the installed firmware (`PS3_DEV_FLASH`) and turns on `SPU_INTERP_UNLIFTED` for the ATRAC decoder.
 - [src/port_settings.c](src/port_settings.c): applies `config.ini` to the game. It reads the resolution and VSync before the renderer starts, then watches the file. It subclasses the game window for the title, Esc, F11, Alt+Enter and F1. Borderless fullscreen keeps the picture's shape over a black backdrop window, and the volume goes through the process's Windows audio session.
 - `PAD_FOCUS_ONLY=1` (runtime patch): the controller only reaches the game while its window is in front, as the keyboard already did.

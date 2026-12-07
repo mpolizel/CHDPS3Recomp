@@ -35,6 +35,10 @@
 #include <xinput.h>
 #include <wincodec.h>
 #include <winhttp.h>
+#include <wincrypt.h>
+#include <mmsystem.h>
+#include "at3_decoders.h"
+#include "../ext/ps3recomp/libs/network/rpcn/rpcn.h"
 
 #include <algorithm>
 #include <atomic>
@@ -506,16 +510,33 @@ struct Item {
     std::function<std::wstring()> desc;
     std::function<void()> act;
     bool cover = false;       // drawn with the game's icon (ICON0) instead of the glyph
+    // In a sub-list, the item's current value in a column on the right, as the
+    // PS3 shows "Enabled" beside a setting (see with_value).
+    std::function<std::wstring()> value;
 };
+
+static Item with_value(Item it, std::function<std::wstring()> v)
+{
+    it.value = std::move(v);
+    return it;
+}
 struct Category {
     std::wstring label;
     wchar_t icon;
     std::vector<Item> items;
     int sel = 0;
     float pos = 0;     // animated selection
+    // A sub-list replaces items; Back brings the outer list back. crumbs
+    // names the lists opened, crumb_icons the items that opened them; as on
+    // the PS3, a sub-list hides the category row and stacks those icons on
+    // the left. sub_a eases 0 (top level) .. 1 (in a sub-list).
+    std::vector<std::pair<std::vector<Item>, int>> outer;
+    std::vector<std::wstring> crumbs;
+    std::vector<wchar_t> crumb_icons;
+    float sub_a = 0;
 };
 
-enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating, Info, Host, Text, Busy, Controls, Remap };
+enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating, Info, Host, Text, Busy, Controls, Remap, News };
 static Mode g_mode = Mode::Menu;
 static std::vector<Category> g_cats;
 static int g_cat = 0;
@@ -582,6 +603,7 @@ struct Setting {
 };
 static std::vector<Setting> g_settings;
 static int g_choice_setting = 0, g_choice_sel = 0;
+static float g_choice_pos = 0, g_choice_a = 0;   // eased scroll and fade of the choices
 
 static std::wstring cfg_get(const Setting& s)
 {
@@ -620,6 +642,8 @@ static void init_settings()
          {{L"1280x720", L"1280 x 720"}, {L"1600x900", L"1600 x 900"}, {L"1920x1080", L"1920 x 1080"}, {L"2560x1440", L"2560 x 1440"}},
          L"1280x720", false},
         {L"Audio", L"Volume", L"Volume", 0xE767, L"The game's volume (Windows' mixer shows the same).", volume, L"100", false},
+        {L"Audio", L"MenuMusic", L"Menu music", 0xE8D6, L"The game's title music in this menu while Play is selected, as on the PS3.",
+         {{L"1", L"On"}, {L"0", L"Off"}}, L"1", false},
         {L"Display", L"Resolution", L"Resolution", 0xE7F4,
          L"The picture the game is shown at. 3840 x 2160 suits 4K screens: each of the game's pixels becomes a sharp "
          L"2 x 2 block. 1920 x 1080 is the game's own, 1280 x 720 the lightest. Applies the next time the game starts.",
@@ -635,6 +659,9 @@ static void init_settings()
     std::vector<std::pair<std::wstring, std::wstring>> themes;
     for (const Theme& t : kThemes) themes.push_back({t.key, t.label});
     themes.push_back({L"monthly", L"Each month (like the PS3)"});
+    g_settings.push_back({L"Launcher", L"CheckUpdates", L"Check for updates at start", 0xE895,
+                          L"Asks GitHub for a new version when the launcher opens, and shows a notification when there is one.",
+                          {{L"1", L"On"}, {L"0", L"Off"}}, L"1", false});
     g_settings.push_back({L"Launcher", L"Theme", L"Color scheme", 0xE790,
                           L"The menu's colours. Move through the list to preview them.", themes, L"crimson", false});
 }
@@ -651,6 +678,8 @@ static void open_choice(int si)
 {
     g_choice_setting = si;
     g_choice_sel = setting_index(g_settings[si]);
+    g_choice_pos = (float)g_choice_sel;
+    g_choice_a = 0;
     g_mode = Mode::Choice;
 }
 
@@ -658,6 +687,12 @@ static void back_to_game();
 static void open_controls();
 static void check_for_updates();
 static void draw_updating();
+static std::wstring update_available();   // the newer version found, or "" (none, or skipped)
+static void open_update();                // Check for updates: What's new if known, else ask GitHub
+static void start_update_check();         // in the background, at start
+static void news_key(int k);
+static void draw_news();
+static void draw_toast();
 
 static void message(const std::wstring& title, const std::wstring& text)
 {
@@ -669,6 +704,30 @@ static void confirm(const std::wstring& title, const std::wstring& text, std::fu
 {
     g_msg_title = title; g_msg_text = text; g_confirm_yes = std::move(yes); g_confirm_no = std::move(no);
     g_mode = Mode::Confirm;
+}
+
+static void open_sub(const std::wstring& name, std::vector<Item> items)
+{
+    Category& c = g_cats[g_cat];
+    c.outer.push_back({std::move(c.items), c.sel});
+    c.crumbs.push_back(name);
+    c.crumb_icons.push_back(c.outer.back().first[c.sel].icon);
+    c.items = std::move(items);
+    c.sel = 0;
+    c.pos = 0;
+}
+
+static bool close_sub()
+{
+    Category& c = g_cats[g_cat];
+    if (c.outer.empty()) return false;
+    c.items = std::move(c.outer.back().first);
+    c.sel = c.outer.back().second;
+    c.pos = (float)c.sel;
+    c.outer.pop_back();
+    c.crumbs.pop_back();
+    c.crumb_icons.pop_back();
+    return true;
 }
 
 static void goto_category(const wchar_t* label)
@@ -1172,6 +1231,8 @@ static void set_online_env(const std::wstring& server)
     SetEnvironmentVariableW(L"PS3_NET_ONLINE", server.empty() ? nullptr : L"1");
     SetEnvironmentVariableW(L"PSNR_SERVER", server.empty() ? nullptr : server.c_str());
     SetEnvironmentVariableW(L"PS3_NP_ONLINE_ID", server.empty() || name.empty() ? nullptr : name.c_str());
+    for (const wchar_t* k : {L"RPCN_SERVER", L"RPCN_USER", L"RPCN_PASSWORD", L"RPCN_TOKEN"})
+        SetEnvironmentVariableW(k, nullptr);   // only play_rpcn_now sets these
 }
 
 static void play_online(const std::wstring& server)
@@ -1196,22 +1257,22 @@ static int g_info_page = 0;
 static void show_online_help()
 {
     g_info = {
-        {L"Online play: how it works",
+        {L"Direct connection: how it works",
          L"One player hosts: their PC runs a small server (included with the launcher) that puts players "
          L"together, as PSN did. Everyone else joins with the host's address. Once a team forms, the game "
          L"talks directly between the PCs.\n\n"
          L"•  Up to 6 players, in the game's Online Play.\n"
          L"•  Everyone needs the same version of this launcher.\n"
-         L"•  Every player needs a different online name (Online > Your online name).\n"
+         L"•  Every player needs a different online name (Online > Direct connection > Your online name).\n"
          L"•  Your saves and progress are your own, as on the PS3."},
         {L"Hosting",
-         L"1.  Online > Host a game. The server starts and the panel shows your address.\n"
+         L"1.  Online > Direct connection > Host a game. The server starts and the panel shows your address.\n"
          L"2.  Send that address to your friends (copy it with X / C).\n"
          L"3.  Choose Play as host (Enter / A).\n"
          L"4.  In the game: Online Play > Co-op Mode or Survival Mode, Create a Team, then Create Team.\n"
          L"5.  Your friends use Quick Match and land in your team. Invitations don't work yet.\n"
          L"6.  When everyone is in: Finalize Team, everyone chooses Ready, and you Start the Game.\n\n"
-         L"The server keeps running while the launcher is open; Online > Stop hosting ends it."},
+         L"The server keeps running while the launcher is open; Stop hosting (in the same list) ends it."},
         {L"Your router (only the host)",
          L"Friends over the internet need the host's router to let them in. The launcher asks the router to "
          L"do it by itself (UPnP), and the Host panel says whether it worked. If it didn't, open the router's "
@@ -1225,14 +1286,14 @@ static void show_online_help()
          L"(CGNAT): then use a VPN such as Tailscale, ZeroTier or Radmin VPN, and give friends the VPN address."},
         {L"Windows Firewall",
          L"Windows blocks programs that wait for connections until you allow them.\n\n"
-         L"•  Easiest: Online > Windows Firewall (or Y / F on the Host panel). Windows asks for administrator "
+         L"•  Easiest: Windows Firewall in this list (or Y / F on the Host panel). Windows asks for administrator "
          L"permission once, and the server and the game are allowed on every network. It also removes a block "
          L"left by choosing Cancel at Windows' own question before.\n"
          L"•  Or, when Windows asks on its own the first time, tick both Private and Public networks and choose "
          L"Allow.\n\n"
          L"The host needs it for the server and the game; players who join need it for the game."},
         {L"Joining a friend",
-         L"1.  Online > Join a friend.\n"
+         L"1.  Online > Direct connection > Join a friend.\n"
          L"2.  Type the host's IP address, or paste it (Ctrl+V, or X on a controller), for example "
          L"203.0.113.7. Only the IP: the launcher adds the rest.\n"
          L"3.  The launcher checks that the host's server answers, then starts the game.\n"
@@ -1282,23 +1343,26 @@ static void host_copy()
 // A line of text typed, or pasted. With a controller only pasting works,
 // so X pastes.
 struct TextEntry {
-    std::wstring title, help, value, allowed;   // allowed: the characters it takes
+    std::wstring title, help, value, allowed;   // allowed: the characters it takes; empty: any printable ASCII
     size_t max = 64;
     std::function<void(const std::wstring&)> ok;
+    bool secret = false;                        // a password: drawn as dots
 };
 static TextEntry g_te;
 
 static void text_entry(const std::wstring& title, const std::wstring& help, const std::wstring& value,
-                       const std::wstring& allowed, size_t max, std::function<void(const std::wstring&)> ok)
+                       const std::wstring& allowed, size_t max, std::function<void(const std::wstring&)> ok,
+                       bool secret = false)
 {
-    g_te = {title, help, value, allowed, max, std::move(ok)};
+    g_te = {title, help, value, allowed, max, std::move(ok), secret};
     g_mode = Mode::Text;
 }
 
 static void text_type(const std::wstring& s)
 {
     for (wchar_t ch : s)
-        if (g_te.value.size() < g_te.max && ch >= 32 && g_te.allowed.find(ch) != std::wstring::npos)
+        if (g_te.value.size() < g_te.max && ch >= 32 &&
+            (g_te.allowed.empty() ? ch < 127 : g_te.allowed.find(ch) != std::wstring::npos))
             g_te.value += ch;
 }
 
@@ -1365,7 +1429,7 @@ static void join()
                 message(L"The server doesn't answer",
                         L"Nothing answered at " + a + L". Check the address, and ask the host to check that "
                         L"Host a game is open, their router forwards the ports to their PC, and the "
-                        L"Windows Firewall allows the server. (Online > How online play works)");
+                        L"Windows Firewall allows the server. (Online > Direct connection > How it works)");
             });
         });
     });
@@ -1386,6 +1450,412 @@ static void edit_name()
     });
 }
 
+// ------------------------------------------------------------- RPCN
+// RPCN (github.com/RipleyTom/rpcn) is the PSN stand-in RPCS3 uses. The game
+// logs in to it itself (ps3recomp's libs/network/rpcn); this keeps the
+// account in launcher.ini [RPCN], with the password and the email token
+// encrypted for this Windows user (DPAPI), checks the login before the game
+// starts, and passes the account to the game in its environment.
+
+static const wchar_t kRpcnDefault[] = L"np.rpcs3.net";
+static const wchar_t kEmailChars[] = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_+@";
+static const wchar_t kTokenChars[] = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+static std::wstring rpcn_get(const wchar_t* key)
+{
+    wchar_t buf[1024] = {};
+    GetPrivateProfileStringW(L"RPCN", key, L"", buf, 1024, g_ini.c_str());
+    return buf;
+}
+
+static void rpcn_put(const wchar_t* key, const std::wstring& v)
+{
+    WritePrivateProfileStringW(L"RPCN", key, v.empty() ? nullptr : v.c_str(), g_ini.c_str());
+}
+
+// DPAPI: only this Windows user on this PC can read it back.
+static std::wstring protect(const std::string& s)
+{
+    if (s.empty()) return L"";
+    DATA_BLOB in{(DWORD)s.size(), (BYTE*)s.data()}, out{};
+    if (!CryptProtectData(&in, L"CHD Recomp RPCN", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+        return L"";
+    DWORD n = 0;
+    std::wstring b64;
+    if (CryptBinaryToStringW(out.pbData, out.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &n)) {
+        b64.resize(n);
+        CryptBinaryToStringW(out.pbData, out.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &b64[0], &n);
+        b64.resize(n);
+    }
+    LocalFree(out.pbData);
+    return b64;
+}
+
+static std::string unprotect(const std::wstring& b64)
+{
+    if (b64.empty()) return "";
+    DWORD n = 0;
+    if (!CryptStringToBinaryW(b64.c_str(), 0, CRYPT_STRING_BASE64, nullptr, &n, nullptr, nullptr)) return "";
+    std::vector<BYTE> raw(n);
+    if (!CryptStringToBinaryW(b64.c_str(), 0, CRYPT_STRING_BASE64, raw.data(), &n, nullptr, nullptr)) return "";
+    DATA_BLOB in{n, raw.data()}, out{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return "";
+    std::string s((const char*)out.pbData, out.cbData);
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return s;
+}
+
+static std::wstring rpcn_server() { std::wstring s = trim(rpcn_get(L"Server")); return s.empty() ? kRpcnDefault : s; }
+
+static void rpcn_split(const std::wstring& server, std::string& host, uint16_t& port)
+{
+    host = narrow(server);
+    port = RPCN_DEFAULT_PORT;
+    size_t colon = host.rfind(':');
+    if (colon != std::string::npos) {
+        int p = atoi(host.c_str() + colon + 1);
+        if (p > 0 && p < 65536) port = (uint16_t)p;
+        host.resize(colon);
+    }
+}
+
+// The account being set up, between one text entry and the next.
+static struct { std::wstring user; std::string pass, email; } g_acct;
+
+static bool rpcn_ready() { return !rpcn_get(L"User").empty() && !rpcn_get(L"Password").empty(); }
+
+static void rpcn_ask_token(std::function<void(const std::string&)> then);
+
+// Log in as g_acct with token (may be empty), on a background thread, then
+// either keep the account or say what went wrong. A server that emails a
+// token asks for it here (the first login needs it).
+static void rpcn_login(const std::string& token, std::function<void()> after)
+{
+    std::wstring user = g_acct.user, server = rpcn_server();
+    std::string pass = g_acct.pass;
+    run_busy(L"RPCN", L"Logging in to " + server + L" as " + user + L"...", [=] {
+        std::string host;
+        uint16_t port;
+        rpcn_split(server, host, port);
+        char err[200] = "";
+        int r = rpcn_account(host.c_str(), port, RPCN_ACCOUNT_LOGIN, narrow(user).c_str(), pass.c_str(),
+                             token.c_str(), nullptr, err, sizeof err);
+        std::wstring why = widen(err);
+        return std::function<void()>([=] {
+            if (r == 1) {
+                rpcn_put(L"User", user);
+                rpcn_put(L"Password", protect(pass));
+                rpcn_put(L"Token", protect(token));
+                if (after) after();
+                return;
+            }
+            if (r == -RPCN_E_LOGIN_TOKEN) {
+                rpcn_ask_token([after](const std::string& t) { rpcn_login(t, after); });
+                return;
+            }
+            message(L"Couldn't log in", r == 0 ? L"RPCN didn't answer: " + why + L". Check your internet "
+                    L"connection, and Online > RPCN > Server." : L"RPCN said: " + why + L".");
+        });
+    });
+}
+
+static void rpcn_ask_token(std::function<void(const std::string&)> then)
+{
+    text_entry(L"Your RPCN token",
+               L"This account needs the token RPCN emailed when it was created. Type it or paste it here. "
+               L"No email? Look in spam, or use Account > Send the token again.",
+               L"", kTokenChars, 64, [then](const std::wstring& v) {
+        std::wstring t = trim(v);
+        if (!t.empty()) then(narrow(t));
+    });
+}
+
+static bool rpcn_name_ok(const std::wstring& n)
+{
+    if (n.size() < 3 || n.size() > 16 || !iswalpha(n[0])) {
+        message(L"RPCN account", L"Account names have 3 to 16 letters, digits, - or _, and start with a letter.");
+        return false;
+    }
+    return true;
+}
+
+static void rpcn_logged_in()
+{
+    message(L"RPCN", L"You're logged in as " + rpcn_get(L"User") + L". Choose Play online to start.");
+}
+
+static void rpcn_log_in()
+{
+    text_entry(L"Log in to RPCN", L"Your RPCN account name. It's also your name in the game.",
+               rpcn_get(L"User"), kNameChars, 16, [](const std::wstring& v) {
+        g_acct.user = trim(v);
+        if (!rpcn_name_ok(g_acct.user)) return;
+        text_entry(L"Password", L"The password of " + g_acct.user + L".", L"", L"", 64, [](const std::wstring& p) {
+            if (p.empty()) return;
+            g_acct.pass = narrow(p);
+            rpcn_login("", rpcn_logged_in);
+        }, true);
+    });
+}
+
+static void rpcn_create()
+{
+    text_entry(L"Create an RPCN account",
+               L"Pick a name: 3 to 16 letters, digits, - or _, starting with a letter. It's also your name in the game.",
+               L"", kNameChars, 16, [](const std::wstring& v) {
+        g_acct.user = trim(v);
+        if (!rpcn_name_ok(g_acct.user)) return;
+        text_entry(L"Password", L"A password for " + g_acct.user + L". Don't reuse one from another site.",
+                   L"", L"", 64, [](const std::wstring& p) {
+            if (p.size() < 4) { message(L"Password", L"Use at least 4 characters."); return; }
+            g_acct.pass = narrow(p);
+            text_entry(L"Email", L"RPCN emails a token to confirm the account, and uses the address if you "
+                       L"forget the password.", L"", kEmailChars, 100, [](const std::wstring& e) {
+                g_acct.email = narrow(trim(e));
+                if (g_acct.email.find('@') == std::string::npos) { message(L"Email", L"That's not an email address."); return; }
+                std::wstring server = rpcn_server(), user = g_acct.user;
+                std::string pass = g_acct.pass, email = g_acct.email;
+                run_busy(L"RPCN", L"Creating " + user + L" on " + server + L"...", [=] {
+                    std::string host;
+                    uint16_t port;
+                    rpcn_split(server, host, port);
+                    char err[200] = "";
+                    int r = rpcn_account(host.c_str(), port, RPCN_ACCOUNT_CREATE, narrow(user).c_str(),
+                                         pass.c_str(), nullptr, email.c_str(), err, sizeof err);
+                    std::wstring why = widen(err);
+                    return std::function<void()>([=] {
+                        if (r != 1) {
+                            message(L"Couldn't create the account", r == 0 ? L"RPCN didn't answer: " + why + L"."
+                                                                           : L"RPCN said: " + why + L".");
+                            return;
+                        }
+                        rpcn_login("", rpcn_logged_in);   // asks for the token if the server sent one
+                    });
+                });
+            });
+        }, true);
+    });
+}
+
+static void rpcn_resend_token()
+{
+    if (!rpcn_ready()) { message(L"RPCN", L"Log in or create an account first."); return; }
+    std::wstring server = rpcn_server(), user = rpcn_get(L"User");
+    std::string pass = unprotect(rpcn_get(L"Password"));
+    run_busy(L"RPCN", L"Asking " + server + L" to email the token again...", [=] {
+        std::string host;
+        uint16_t port;
+        rpcn_split(server, host, port);
+        char err[200] = "";
+        int r = rpcn_account(host.c_str(), port, RPCN_ACCOUNT_RESEND_TOKEN, narrow(user).c_str(), pass.c_str(),
+                             nullptr, nullptr, err, sizeof err);
+        std::wstring why = widen(err);
+        return std::function<void()>([=] {
+            message(L"RPCN", r == 1 ? L"Sent: look for RPCN's email, then use Play online and type the token when asked."
+                                    : L"It didn't work: " + why + L".");
+        });
+    });
+}
+
+static void play_rpcn_now()
+{
+    std::wstring server = rpcn_server();
+    std::string host;
+    uint16_t port;
+    rpcn_split(server, host, port);
+    std::wstring addr = widen(host) + L":" + std::to_wstring(port);
+    std::string pass = unprotect(rpcn_get(L"Password")), token = unprotect(rpcn_get(L"Token"));
+    SetEnvironmentVariableW(L"PS3_NET_ONLINE", L"1");
+    SetEnvironmentVariableW(L"RPCN_SERVER", addr.c_str());
+    SetEnvironmentVariableW(L"RPCN_USER", rpcn_get(L"User").c_str());
+    SetEnvironmentVariableW(L"RPCN_PASSWORD", widen(pass).c_str());
+    SetEnvironmentVariableW(L"RPCN_TOKEN", token.empty() ? nullptr : widen(token).c_str());
+    SecureZeroMemory(&pass[0], pass.size());
+    std::wstring why;
+    bool ok = start_game(why);
+    set_online_env(L"");   // clears all of it again
+    if (!ok) { message(L"Play online", why); return; }
+    g_hidden_for_game = true;
+    ShowWindow(g_hwnd, SW_HIDE);
+}
+
+// Play online: check the login first, so a wrong password or a missing token
+// is said here rather than the game quietly staying offline.
+static void rpcn_play()
+{
+    if (!game_installed()) {
+        message(L"Not installed yet", L"Install the game first: choose your package under Installation, then Install.");
+        return;
+    }
+    if (!rpcn_ready()) {
+        message(L"RPCN", L"Set up your account first: Online > RPCN > Account (log in, or create one; it's free).");
+        return;
+    }
+    g_acct.user = rpcn_get(L"User");
+    g_acct.pass = unprotect(rpcn_get(L"Password"));
+    if (g_acct.pass.empty()) {
+        message(L"RPCN", L"The saved password can't be read on this Windows account: log in again under Account.");
+        return;
+    }
+    rpcn_login(unprotect(rpcn_get(L"Token")), [] {
+        firewall_first(L"The game has to be reachable by the other players.", [] { play_rpcn_now(); });
+    });
+}
+
+static void rpcn_edit_server()
+{
+    text_entry(L"RPCN server",
+               L"Leave it empty for RPCS3's server (np.rpcs3.net). For another one: its address, and :port if "
+               L"it isn't 31313.", rpcn_get(L"Server"), kAddrChars, 80, [](const std::wstring& v) {
+        std::wstring s = trim(v);
+        if (s == kRpcnDefault) s.clear();
+        if (s != trim(rpcn_get(L"Server"))) {
+            rpcn_put(L"Server", s);
+            // An account lives on one server.
+            rpcn_put(L"User", L"");
+            rpcn_put(L"Password", L"");
+            rpcn_put(L"Token", L"");
+        }
+    });
+}
+
+static void show_rpcn_help()
+{
+    g_info = {
+        {L"RPCN: how it works",
+         L"RPCN is a free stand-in for PSN, made for the RPCS3 emulator and run by its developers. With an RPCN "
+         L"account you play with anyone else using this launcher, without hosting anything or swapping "
+         L"addresses.\n\n"
+         L"•  Up to 6 players, in the game's Online Play: Quick Match and team lists work as on PSN.\n"
+         L"•  The server only puts players together; the game then talks directly between the PCs.\n"
+         L"•  Your RPCN name is your name in the game.\n"
+         L"•  Players on RPCS3 itself are in a different list: the two can't play together."},
+        {L"Your account",
+         L"Online > RPCN > Account:\n\n"
+         L"•  Create a new account: a name, a password and your email. RPCN emails a token; the launcher asks "
+         L"for it at the first login.\n"
+         L"•  Log in with an account you already have (from RPCS3, for example).\n\n"
+         L"The password and the token stay in launcher.ini encrypted, readable only by your Windows account. "
+         L"Forget this account removes them."},
+        {L"Playing",
+         L"1.  Online > RPCN > Play online. The launcher checks the login, then starts the game.\n"
+         L"2.  In the game: Online Play > Co-op Mode or Survival Mode.\n"
+         L"3.  One player creates a team; the others use Quick Match, or pick it from the list.\n\n"
+         L"No router changes are needed in most homes: both PCs open the way to each other by themselves. "
+         L"If players can't connect, allow the game in Windows Firewall (Online > RPCN > Windows Firewall). "
+         L"Some providers' networks (CGNAT) still block it: then use Direct connection over a VPN."},
+    };
+    g_info_page = 0;
+    g_mode = Mode::Info;
+}
+
+static Item firewall_item()
+{
+    return with_value({L"Windows Firewall", 0xEA18, [] {
+        std::lock_guard<std::mutex> lk(g_on.m);
+        if (g_on.fw == 1) return std::wstring(L"Allowed: the game (and the server, when you host) can be reached");
+        if (g_on.fw == 0) return std::wstring(L"Not allowed yet: choose to allow the game (asks for administrator permission)");
+        return std::wstring(L"Checking...");
+    }, [] {
+        confirm(L"Allow in Windows Firewall?",
+                L"Windows will ask for administrator permission, then the online server and the game are "
+                L"allowed on every network. Rules Windows made for them before, including a block, are replaced.",
+                fw_allow);
+    }}, [] {
+        std::lock_guard<std::mutex> lk(g_on.m);
+        return std::wstring(g_on.fw == 1 ? L"Allowed" : g_on.fw == 0 ? L"Not allowed" : L"");
+    });
+}
+
+static std::vector<Item> rpcn_account_items()
+{
+    return {
+        {L"Log in", 0xE77B, [] {
+            return std::wstring(L"With an RPCN account you already have, from RPCS3 for example");
+        }, rpcn_log_in},
+        {L"Create a new account", 0xE8FA, [] {
+            return L"Free: a name, a password and your email, on " + rpcn_server();
+        }, rpcn_create},
+        {L"Send the token again", 0xE715, [] {
+            return std::wstring(L"For a new account whose email with the token never came");
+        }, rpcn_resend_token},
+        {L"Forget this account", 0xE74D, [] {
+            std::wstring u = rpcn_get(L"User");
+            return u.empty() ? std::wstring(L"No account saved") : L"Removes " + u + L" and its password from this PC";
+        }, [] {
+            if (rpcn_get(L"User").empty()) { message(L"RPCN", L"No account is saved."); return; }
+            confirm(L"Forget this account?", L"The name, password and token are removed from this PC. "
+                    L"The account itself stays on the server.", [] {
+                rpcn_put(L"User", L"");
+                rpcn_put(L"Password", L"");
+                rpcn_put(L"Token", L"");
+            });
+        }},
+    };
+}
+
+static std::vector<Item> rpcn_items()
+{
+    return {
+        {L"Play online", 0xE768, [] {
+            return rpcn_ready() ? L"Start the game logged in to RPCN as " + rpcn_get(L"User")
+                                : std::wstring(L"Set up your account first (Account, below)");
+        }, rpcn_play},
+        with_value({L"Account", 0xE77B, [] {
+            std::wstring u = rpcn_get(L"User");
+            return u.empty() ? std::wstring(L"Not set up: log in, or create an account (it's free)")
+                             : L"Logged in as " + u + L" on " + rpcn_server();
+        }, [] { open_sub(L"Account", rpcn_account_items()); }}, [] {
+            std::wstring u = rpcn_get(L"User");
+            return u.empty() ? std::wstring(L"Not set up") : u;
+        }),
+        with_value({L"Server", 0xE968, [] {
+            return std::wstring(L"The RPCN server to use: RPCS3's own (np.rpcs3.net) unless you run another");
+        }, rpcn_edit_server}, [] { return rpcn_server(); }),
+        firewall_item(),
+        {L"How RPCN works", 0xE897, [] {
+            return std::wstring(L"The account, playing, and what to do if players can't connect");
+        }, show_rpcn_help},
+    };
+}
+
+static std::vector<Item> direct_items()
+{
+    return {
+        {L"How it works", 0xE897, [] {
+            return std::wstring(L"Hosting, joining, your router and Windows Firewall, step by step");
+        }, show_online_help},
+        {L"Host a game", 0xE968, [] {
+            std::lock_guard<std::mutex> lk(g_on.m);
+            if (g_on.server == 2 && g_on.pub == 2)
+                return L"Hosting: friends join at " + g_on.public_ip + L". Open the panel to play";
+            return std::wstring(L"Runs the server on this PC and shows the address to give your friends");
+        }, open_host},
+        {L"Join a friend", 0xE8FA, [] {
+            std::wstring s = online_get(L"Server");
+            return s.empty() ? std::wstring(L"Play in a friend's game: you need the address their Host panel shows")
+                             : L"Play in a friend's game. Last address: " + s;
+        }, join},
+        with_value({L"Your online name", 0xE77B, [] {
+            std::wstring n = online_get(L"Name");
+            return n.empty() ? std::wstring(L"Not set: the game uses your Windows user name. Each player needs a different one")
+                             : std::wstring(L"Each player in a game needs a different name");
+        }, edit_name}, [] {
+            std::wstring n = online_get(L"Name");
+            return n.empty() ? std::wstring(L"Not set") : n;
+        }),
+        firewall_item(),
+        {L"Stop hosting", 0xE71A, [] {
+            return psnr_running() ? std::wstring(L"Stops the server on this PC: players still in your game are disconnected")
+                                  : std::wstring(L"The server isn't running");
+        }, [] {
+            if (!psnr_running()) { message(L"Stop hosting", L"The server isn't running."); return; }
+            confirm(L"Stop hosting?", L"Players in your game are disconnected.", stop_hosting);
+        }},
+    };
+}
+
 static void build_menu()
 {
     g_cats.clear();
@@ -1403,43 +1873,14 @@ static void build_menu()
         }, import_save},
     }});
     g_cats.push_back({L"Online", 0xE774, {
-        {L"How online play works", 0xE897, [] {
-            return std::wstring(L"Hosting, joining, your router and Windows Firewall, step by step");
-        }, show_online_help},
-        {L"Host a game", 0xE968, [] {
-            std::lock_guard<std::mutex> lk(g_on.m);
-            if (g_on.server == 2 && g_on.pub == 2)
-                return L"Hosting: friends join at " + g_on.public_ip + L". Open the panel to play";
-            return std::wstring(L"Runs the server on this PC and shows the address to give your friends");
-        }, open_host},
-        {L"Join a friend", 0xE8FA, [] {
-            std::wstring s = online_get(L"Server");
-            return s.empty() ? std::wstring(L"Play in a friend's game: you need the address their Host panel shows")
-                             : L"Play in a friend's game. Last address: " + s;
-        }, join},
-        {L"Your online name", 0xE77B, [] {
-            std::wstring n = online_get(L"Name");
-            return n.empty() ? std::wstring(L"Not set: the game uses your Windows user name. Each player needs a different one")
-                             : n + L"   ·   Each player in a game needs a different name";
-        }, edit_name},
-        {L"Windows Firewall", 0xEA18, [] {
-            std::lock_guard<std::mutex> lk(g_on.m);
-            if (g_on.fw == 1) return std::wstring(L"Allowed: the server and the game can be reached");
-            if (g_on.fw == 0) return std::wstring(L"Not allowed yet: choose to allow the server and the game (asks for administrator permission)");
-            return std::wstring(L"Checking...");
-        }, [] {
-            confirm(L"Allow in Windows Firewall?",
-                    L"Windows will ask for administrator permission, then the online server and the game are "
-                    L"allowed on every network. Rules Windows made for them before, including a block, are replaced.",
-                    fw_allow);
-        }},
-        {L"Stop hosting", 0xE71A, [] {
-            return psnr_running() ? std::wstring(L"Stops the server on this PC: players still in your game are disconnected")
-                                  : std::wstring(L"The server isn't running");
-        }, [] {
-            if (!psnr_running()) { message(L"Stop hosting", L"The server isn't running."); return; }
-            confirm(L"Stop hosting?", L"Players in your game are disconnected.", stop_hosting);
-        }},
+        {L"RPCN", 0xE753, [] {
+            std::wstring u = rpcn_get(L"User");
+            return u.empty() ? std::wstring(L"Play with anyone through RPCN, the free PSN stand-in: no hosting, no addresses")
+                             : L"Play with anyone through RPCN   ·   logged in as " + u;
+        }, [] { open_sub(L"RPCN", rpcn_items()); }},
+        {L"Direct connection", 0xE968, [] {
+            return std::wstring(L"One player hosts on their PC; friends join with the host's address");
+        }, [] { open_sub(L"Direct connection", direct_items()); }},
     }});
     g_cats.push_back({L"Licences", 0xE8D7, {
         {L"Add DLC", 0xE7B8, [] {
@@ -1478,12 +1919,33 @@ static void build_menu()
             set.items.push_back({L"Back to game", 0xE768, [] {
                 return std::wstring(L"Close the settings and return to the game (Esc / B)");
             }, back_to_game});
-        for (size_t i = 0; i < g_settings.size(); ++i) {
-            set.items.push_back({g_settings[i].label, g_settings[i].icon, [i] {
-                const Setting& s = g_settings[i];
-                return s.values[setting_index(s)].second + L"   ·   " + s.help;
-            }, [i] { open_choice((int)i); }});
-        }
+        // Grouped as on the PS3 (Display Settings, Sound Settings, ...): each
+        // group is a sub-list, each setting shows its value on the right and
+        // opens its choices beside it.
+        auto group = [](std::initializer_list<const wchar_t*> sections) {
+            std::vector<Item> items;
+            for (size_t i = 0; i < g_settings.size(); ++i) {
+                bool in = false;
+                for (const wchar_t* sec : sections) in |= wcscmp(g_settings[i].section, sec) == 0;
+                if (!in) continue;
+                items.push_back(with_value({g_settings[i].label, g_settings[i].icon, [i] {
+                    return std::wstring(g_settings[i].help);
+                }, [i] { open_choice((int)i); }}, [i] {
+                    const Setting& s = g_settings[i];
+                    return s.values[setting_index(s)].second;
+                }));
+            }
+            return items;
+        };
+        set.items.push_back({L"Display", 0xE7F4, [] {
+            return std::wstring(L"Screen, window size, resolution and VSync");
+        }, [group] { open_sub(L"Display", group({L"Display"})); }});
+        set.items.push_back({L"Sound", 0xE767, [] {
+            return std::wstring(L"The game's volume");
+        }, [group] { open_sub(L"Sound", group({L"Audio"})); }});
+        set.items.push_back({L"Interface", 0xE771, [] {
+            return std::wstring(L"Show FPS, Esc in the game, and the menu's colour scheme");
+        }, [group] { open_sub(L"Interface", group({L"Interface", L"Launcher"})); }});
         set.items.push_back({L"Controls", 0xE765, [] {
             return std::wstring(L"Which device each player uses, and the keyboard's keys and each controller's "
                                 L"buttons. In the game: F1 settings, F11 or Alt+Enter fullscreen.");
@@ -1495,8 +1957,11 @@ static void build_menu()
         {L"Logs", 0xE8A5, [] { return std::wstring(L"The game's and the installer's logs"); },
          [] { CreateDirectoryW((g_root + L"\\out").c_str(), nullptr); open_path(g_root + L"\\out"); }},
         {L"Check for updates", 0xE895, [] {
+            std::wstring v = update_available();
+            if (!v.empty() && (v[0] == L'v' || v[0] == L'V')) v = v.substr(1);
+            if (!v.empty()) return L"Version " + v + L" is available: see what's new and update";
             return L"Installed: " + version_text() + L". Your saves, settings, licences and DLC are kept.";
-        }, check_for_updates},
+        }, open_update},
         {L"Support the project", 0xEB51, [] { return std::wstring(L"buymeacoffee.com/mpolizel"); },
          [] { open_path(L"https://buymeacoffee.com/mpolizel"); }},
         {L"About", 0xE946, [] {
@@ -1511,6 +1976,131 @@ static void build_menu()
     if (!game_installed()) goto_category(L"Installation");
     fw_check();
 }
+
+// ------------------------------------------------------------- menu music
+//
+// As the PS3 plays a game's SND0 while its icon is selected: the game's title
+// music fades in a moment after Play is selected (with the game's background)
+// and fades out when the selection moves, the game starts or the launcher
+// loses the focus; the next time it starts from the beginning again. It is the
+// game's own track (USRDIR/data/sound/bgm_001/title_dhd.msf: MSF, ATRAC3 joint
+// stereo, 48 kHz) read from the installed copy, decoded once with ps3recomp's
+// ATRAC3 decoder and played through waveOut. Settings > Sound > Menu music
+// turns it off; the game's Volume setting scales it.
+//
+// The loop: the music repeats every 2880062 samples (60 s), and the repeat
+// holds up to about sample 3015000, where the file's tail starts to differ;
+// both measured by cross-correlating the decoded track with itself (the MSF
+// header's loop fields don't match what the music does). Playback runs to
+// kLoopEnd and goes back kLoopLen samples, crossfading the last 20 ms.
+
+namespace music {
+constexpr long kLoopLen = 2880062, kLoopEnd = 3015000, kXfade = 960, kFrames = 2400;
+static std::atomic<float> g_target{0};   // 0..1, set by the menu every frame
+static std::atomic<ULONGLONG> g_beat{0};   // when it was last set: a menu that stops
+                                           // drawing (hidden for the game) means silence
+static bool g_started = false;
+
+static bool load(std::vector<int16_t>& pcm)
+{
+    std::wstring p = g_root + L"\\game\\base\\USRDIR\\data\\sound\\bgm_001\\title_dhd.msf";
+    FILE* f = _wfopen(p.c_str(), L"rb");
+    if (!f) return false;
+    std::vector<uint8_t> d;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len > 0 && len < (16 << 20)) { d.resize((size_t)len); d.resize(fread(d.data(), 1, d.size(), f)); }
+    fclose(f);
+    auto be32 = [&](size_t o) { return (uint32_t)d[o] << 24 | (uint32_t)d[o + 1] << 16 | (uint32_t)d[o + 2] << 8 | d[o + 3]; };
+    if (d.size() < 0x40 || memcmp(d.data(), "MSF", 3) != 0) return false;
+    uint32_t codec = be32(4), ch = be32(8), size = be32(12), rate = be32(16);
+    if (codec != 4 || ch != 2 || rate != 48000) return false;   // ATRAC3 LP, as this track is
+    int ba = 0x60 * 2;
+    const uint8_t extra[14] = {1, 0, 0, 0x10, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0};   // WAV-style: joint stereo
+    ATRAC3Context* dec = atrac3_alloc(2, &ba, extra, sizeof extra);
+    if (!dec) return false;
+    float l[4096], r[4096];
+    float* out[2] = {l, r};
+    size_t end = std::min(d.size(), (size_t)0x40 + size);
+    for (size_t o = 0x40; o + ba <= end; o += ba) {
+        int n = 0;
+        if (atrac3_decode_frame(dec, out, &n, &d[o], ba) < 0) { n = 1024; std::fill(l, l + n, 0.0f); std::fill(r, r + n, 0.0f); }
+        for (int i = 0; i < n; ++i) {
+            pcm.push_back((int16_t)std::clamp(l[i] * 32767.0f, -32768.0f, 32767.0f));
+            pcm.push_back((int16_t)std::clamp(r[i] * 32767.0f, -32768.0f, 32767.0f));
+        }
+    }
+    atrac3_free(dec);
+    return pcm.size() / 2 > 48000;
+}
+
+static void run()
+{
+    std::vector<int16_t> pcm;
+    if (!load(pcm)) return;
+    const long n = (long)(pcm.size() / 2);
+    const bool loops = n > kLoopEnd && kLoopEnd > kLoopLen;
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM; wf.nChannels = 2; wf.nSamplesPerSec = 48000;
+    wf.wBitsPerSample = 16; wf.nBlockAlign = 4; wf.nAvgBytesPerSec = 48000 * 4;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HWAVEOUT wo = nullptr;
+    if (waveOutOpen(&wo, WAVE_MAPPER, &wf, (DWORD_PTR)ev, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) return;
+    static int16_t bufs[4][kFrames * 2];
+    WAVEHDR hdr[4] = {};
+    long pos = 0;
+    float gain = 0;
+    auto fill = [&](int16_t* o) {
+        const float tg = GetTickCount64() - g_beat.load() < 400 ? g_target.load() : 0.0f;
+        if (tg == 0 && gain < 1e-4f) {   // silent: next time from the top
+            gain = 0;
+            pos = 0;
+            std::fill(o, o + kFrames * 2, (int16_t)0);
+            return;
+        }
+        for (long i = 0; i < kFrames; ++i) {
+            gain += (tg - gain) * 0.00005f;   // ~0.4 s fades
+            for (int c = 0; c < 2; ++c) {
+                float v = pcm[pos * 2 + c];
+                if (loops && pos >= kLoopEnd - kXfade) {
+                    float t = (float)(pos - (kLoopEnd - kXfade)) / kXfade;
+                    v = v * (1 - t) + pcm[(pos - kLoopLen) * 2 + c] * t;
+                }
+                o[i * 2 + c] = (int16_t)std::clamp(v * gain, -32768.0f, 32767.0f);
+            }
+            if (++pos >= (loops ? kLoopEnd : n)) pos = loops ? pos - kLoopLen : 0;
+        }
+    };
+    for (int k = 0; k < 4; ++k) {
+        hdr[k].lpData = (LPSTR)bufs[k];
+        hdr[k].dwBufferLength = kFrames * 4;
+        waveOutPrepareHeader(wo, &hdr[k], sizeof hdr[k]);
+        fill(bufs[k]);
+        waveOutWrite(wo, &hdr[k], sizeof hdr[k]);
+    }
+    for (;;) {
+        WaitForSingleObject(ev, 200);
+        for (int k = 0; k < 4; ++k) {
+            if (!(hdr[k].dwFlags & WHDR_DONE)) continue;
+            fill(bufs[k]);
+            waveOutWrite(wo, &hdr[k], sizeof hdr[k]);
+        }
+    }
+}
+
+// Starts the player the first time the menu wants music (the track is
+// decoded then, off the UI thread). level: 0 = silent .. 1 = full.
+static void set(float level)
+{
+    g_target = level;
+    g_beat = GetTickCount64();
+    if (level > 0 && !g_started) {
+        g_started = true;
+        std::thread(run).detach();
+    }
+}
+}  // namespace music
 
 // ------------------------------------------------------------- rendering
 
@@ -1668,6 +2258,17 @@ static void text(const std::wstring& s, IDWriteTextFormat* f, float x, float y, 
     g_rt->DrawText(s.c_str(), (UINT32)s.size(), f, D2D1::RectF(x, y, x + w, y + h), g_brush);
 }
 
+// The height s takes wrapped at width w.
+static float text_height(const std::wstring& s, IDWriteTextFormat* f, float w)
+{
+    IDWriteTextLayout* l = nullptr;
+    if (FAILED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, w, 1000, &l))) return 20;
+    DWRITE_TEXT_METRICS m{};
+    l->GetMetrics(&m);
+    l->Release();
+    return m.height;
+}
+
 static void draw_waves(float t)
 {
     // Three ribbons of summed sines drifting at different speeds.
@@ -1726,16 +2327,118 @@ static void draw_header()
     f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
 }
 
+// A sub-list, laid out like the PS3's: the category row gives way to the
+// icons that led here, stacked on the left (the one just opened largest, the
+// ones before it small, above and to its left) with a ◄ pointing at the list;
+// the list runs vertically through the middle of the screen, the selected
+// item bright with its description under it, the others dim, no plate.
+static void draw_sub(Category& c, float t)
+{
+    (void)t;
+    const float s = c.sub_a;                    // slides in from the right as it fades in
+    const float dx = (1 - s) * 80;
+    const float mid = 330;                      // the selected item's line
+    const float stack_x = 150, list_x = 300 + dx;
+
+    // the stacked icons: the category, then each list opened, the last largest
+    std::vector<wchar_t> icons{c.icon};
+    icons.insert(icons.end(), c.crumb_icons.begin(), c.crumb_icons.end());
+    int n = (int)icons.size();
+    // The list before this one: small, tucked behind the large icon's top
+    // left. The category, when that is not already it: higher up, faint,
+    // where the category row was.
+    if (n >= 2) {
+        color(1, 1, 1, s * 0.55f);
+        text(std::wstring(1, icons[n - 2]), f_icon_item, stack_x - 78, mid - 52, 64, 52);
+    }
+    if (n >= 3) {
+        color(1, 1, 1, s * 0.35f);
+        text(std::wstring(1, icons[0]), f_icon_cat, stack_x - 60, mid - 170, 120, 64);
+    }
+    color(1, 1, 1, s * 0.95f);
+    text(std::wstring(1, icons[n - 1]), f_icon_cat, stack_x - 60, mid - 20, 120, 64);
+    color(1, 1, 1, s * 0.85f);
+    f_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    text(c.crumbs.back(), f_small, stack_x - 90, mid + 50, 180, 24);
+    f_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    {   // ◄, pointing at the list
+        float ax = stack_x + 66, ay = mid + 26;
+        ID2D1PathGeometry* g = nullptr;
+        ID2D1GeometrySink* k = nullptr;
+        g_d2d->CreatePathGeometry(&g);
+        g->Open(&k);
+        k->BeginFigure(D2D1::Point2F(ax, ay), D2D1_FIGURE_BEGIN_FILLED);
+        k->AddLine(D2D1::Point2F(ax + 10, ay - 7));
+        k->AddLine(D2D1::Point2F(ax + 10, ay + 7));
+        k->EndFigure(D2D1_FIGURE_END_CLOSED);
+        k->Close();
+        k->Release();
+        color(1, 1, 1, s * (0.55f + 0.2f * sinf(t * 2.2f)));
+        g_rt->FillGeometry(g, g_brush);
+        g->Release();
+    }
+    g_hits.push_back({D2D1::RectF(stack_x - 100, mid - 140, stack_x + 90, mid + 80), g_cat, -2});
+
+    // below the selected item there is its description to clear, as many
+    // lines as it takes (narrower while a setting's choices are open)
+    const bool choosing = g_mode == Mode::Choice;
+    const float desc_w = choosing ? 380.0f : 690.0f;
+    std::wstring sel_desc = c.sel < (int)c.items.size() ? c.items[c.sel].desc() : L"";
+    const float extra = std::max(34.0f, text_height(sel_desc, f_desc, desc_w) + 4);
+    for (size_t i = 0; i < c.items.size(); ++i) {
+        float rel = (float)i - c.pos;
+        const float step = 58;
+        float y = rel >= 0 ? mid + rel * step + std::min(rel, 1.0f) * extra : mid + rel * step;
+        if (y < 70 || y > 640) continue;        // off the list's band
+        bool sel = (int)i == c.sel;
+        float dist = fabsf(rel);
+        float a = s * (sel ? 1.0f : std::max(0.18f, 0.55f - 0.08f * dist));
+        color(1, 1, 1, a);
+        text(std::wstring(1, c.items[i].icon), f_icon_item, list_x, y, 64, 52);
+        if (sel) {   // the selected label glows, as on the PS3: a soft halo of the theme's tint
+            float ga = s * (0.05f + 0.025f * sinf(t * 2.2f));
+            color(std::min(1.0f, T->tint.r + 0.3f), std::min(1.0f, T->tint.g + 0.3f), std::min(1.0f, T->tint.b + 0.3f), ga);
+            for (int gy = -2; gy <= 2; gy += 2)
+                for (int gx = -2; gx <= 2; gx += 2)
+                    if (gx || gy) text(c.items[i].label, f_item_sel, list_x + 72 + gx, y + gy, 700, 52);
+            color(1, 1, 1, a);
+        }
+        text(c.items[i].label, sel ? f_item_sel : f_item, list_x + 72, y, 700, 52);
+        // the value column, hidden for the setting whose choices are open beside it
+        if (c.items[i].value && !choosing) {
+            std::wstring v = c.items[i].value();
+            if (!v.empty()) {
+                color(1, 1, 1, sel ? 0.75f * s : a * 0.85f);
+                text(v, f_desc, list_x + 470, y + 14, 330, 30);
+            }
+        }
+        if (sel) {
+            color(std::min(1.0f, T->tint.r + 0.06f), std::min(1.0f, T->tint.g + 0.06f), std::min(1.0f, T->tint.b + 0.06f), 0.85f * s);
+            text(sel_desc, f_desc, list_x + 74, y + 48, desc_w, 200);
+        }
+        g_hits.push_back({D2D1::RectF(list_x - 10, y - 4, list_x + 780, y + (sel ? 90 : 52)), g_cat, (int)i});
+    }
+
+    color(1, 1, 1, 0.5f);
+    text(L"↑ ↓  Move      Enter / A  Select      ← / Esc / B  Back", f_small, 40, 720 - 44, 900, 24);
+}
+
 static void draw_menu(float t)
 {
     const float cx = 330, row_y = 170, spacing = 160;
     g_hits.clear();
+    if (!g_cats[g_cat].outer.empty()) { draw_sub(g_cats[g_cat], t); return; }
+    const float back_a = 1 - g_cats[g_cat].sub_a;   // coming back out of a sub-list
     for (size_t i = 0; i < g_cats.size(); ++i) {
         float x = cx + ((float)i - g_cat_pos) * spacing;
         float d = fabsf((float)i - g_cat_pos);
-        float a = d < 1 ? 1.0f - 0.55f * d : 0.45f / (0.6f + d * 0.4f);
+        float a = (d < 1 ? 1.0f - 0.55f * d : 0.45f / (0.6f + d * 0.4f)) * back_a;
         color(1, 1, 1, a);
         text(std::wstring(1, g_cats[i].icon), f_icon_cat, x - 60, row_y, 120, 64);
+        if (g_cats[i].label == L"System" && !update_available().empty()) {   // an update waits
+            color(T->tint.r, T->tint.g, T->tint.b, std::max(a, 0.6f));
+            g_rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + 30, row_y + 8), 6, 6), g_brush);
+        }
         if ((int)i == g_cat) {
             color(1, 1, 1, 0.95f);
             text(g_cats[i].label, f_cat, x - 90, row_y + 66, 180, 28);
@@ -1891,29 +2594,33 @@ static void draw_dialog(bool with_choice)
     text(with_choice ? L"Enter / A  Yes        Esc / B  No" : L"Enter / A  OK", f_small, x + 40, y + h - 46, w - 80, 24);
 }
 
+// A setting's choices, as on the PS3: a dark column slides in on the right,
+// the choices run through it vertically with the one under the cursor on the
+// setting's own line, and a tick marks the one in use.
 static void draw_choice()
 {
     const Setting& s = g_settings[g_choice_setting];
-    float n = (float)s.values.size();
-    float row = 40, x = 760, w = 440, h = 96 + n * row;
-    float y = std::max(60.0f, 360 - h / 2);
-    color(0, 0, 0, 0.35f);
-    g_rt->FillRectangle(D2D1::RectF(-2000, -2000, 4000, 4000), g_brush);
-    panel(x, y, w, h);
-    color(1, 1, 1);
-    text(s.label, f_cat, x, y + 22, w, 28);       // f_cat is centred
+    const float a = std::max(0.05f, g_choice_a);
+    const float x0 = 780 + (1 - a) * 120, mid = 330, row = 46;
+    color(T->panel.r, T->panel.g, T->panel.b, 0.92f * a);
+    g_rt->FillRectangle(D2D1::RectF(x0, -10, 1400, 730), g_brush);
+    color(T->tint.r, T->tint.g, T->tint.b, 0.35f * a);
+    g_rt->DrawLine(D2D1::Point2F(x0, -10), D2D1::Point2F(x0, 730), g_brush, 1.2f);
     int current = setting_index(s);
     for (size_t i = 0; i < s.values.size(); ++i) {
-        float ry = y + 66 + i * row;
-        if ((int)i == g_choice_sel) {
-            color(1, 1, 1, 0.12f);
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 16, ry - 4, x + w - 16, ry + row - 6), 8, 8), g_brush);
+        float rel = (float)i - g_choice_pos;
+        float y = mid + 8 + rel * row;
+        if (y < 70 || y > 640) continue;
+        bool sel = (int)i == g_choice_sel;
+        if (sel) {
+            color(T->tint.r, T->tint.g, T->tint.b, 0.16f * a);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0 + 14, y - 6, x0 + 480, y + 36), 8, 8), g_brush);
         }
-        color(1, 1, 1, (int)i == g_choice_sel ? 1.0f : 0.7f);
-        text(s.values[i].second, f_body, x + 56, ry + 4, w - 80, 28);
+        color(1, 1, 1, a * (sel ? 1.0f : std::max(0.25f, 0.65f - 0.1f * fabsf(rel))));
+        text(s.values[i].second, f_body, x0 + 60, y, 420, 30);
         if ((int)i == current) {
-            color(T->tint.r, T->tint.g, T->tint.b, 0.95f);
-            text(std::wstring(1, (wchar_t)0xE73E), f_icon_item, x + 14, ry - 6, 44, 44);
+            color(T->tint.r, T->tint.g, T->tint.b, 0.95f * a);
+            text(std::wstring(1, (wchar_t)0xE73E), f_icon_item, x0 + 18, y - 8, 44, 44);
         }
     }
 }
@@ -1988,7 +2695,7 @@ static void draw_host()
         color(1.0f, 0.75f, 0.45f);
         router = L"The router opened the ports, but its internet address (" + g_on.upnp_ext + L") isn't yours: your "
                  L"provider shares one address between customers (CGNAT), so friends over the internet can't reach "
-                 L"you. Use a VPN such as Tailscale, ZeroTier or Radmin VPN (Online > How online play works).";
+                 L"you. Use a VPN such as Tailscale, ZeroTier or Radmin VPN (Online > Direct connection > How it works).";
     } else if (g_on.upnp == 2) {
         accent(0.95f);
         router = L"Opened automatically (UPnP): your router forwards the ports to this PC while you host.";
@@ -2024,7 +2731,7 @@ static void draw_host()
     text(L"Enter / A  Play as host      X / C  Copy the IP      Y / F  Allow in Firewall      Esc / B  Back",
          f_small, lx, y + h - 66, lw, 24);
     color(1, 1, 1, 0.5f);
-    text(L"The server keeps running while the launcher is open (Online > Stop hosting ends it). Help: Online > How online play works.",
+    text(L"The server keeps running while the launcher is open (Stop hosting ends it). Help: Online > Direct connection > How it works.",
          f_small, lx, y + h - 40, lw, 24);
 }
 
@@ -2044,7 +2751,8 @@ static void draw_text_entry(float t)
     g_rt->DrawRoundedRectangle(box, g_brush, 1.4f);
     bool caret = fmodf(t, 1.0f) < 0.55f;
     color(1, 1, 1);
-    text(g_te.value + (caret ? L"|" : L" "), f_item, x + 56, y + 165, w - 112, 52);
+    std::wstring shown = g_te.secret ? std::wstring(g_te.value.size(), L'•') : g_te.value;
+    text(shown + (caret ? L"|" : L" "), f_item, x + 56, y + 165, w - 112, 52);
     accent(0.9f);
     text(L"Type it      Ctrl+V / X  Paste      Enter / A  OK      Esc / B  Cancel", f_small, x + 40, y + h - 48, w - 80, 24);
 }
@@ -2676,6 +3384,25 @@ static void render()
     bool on_play = g_mode != Mode::Installing && g_mode != Mode::Updating && !g_cats.empty() &&
                    g_cats[g_cat].label == L"Game" && g_cats[g_cat].sel == 0;
     ID2D1Bitmap* pic = on_play ? art(g_pic) : nullptr;
+    {   // the menu music: a moment after Play is selected, while this window has the focus
+        static ULONGLONG since = 0;
+        static int poll = 0;
+        static float level = 1;
+        if (poll-- <= 0) {   // the settings, twice a second
+            poll = 30;
+            level = 1;
+            for (const Setting& s : g_settings) {
+                if (wcscmp(s.key, L"Volume") == 0) level *= _wtoi(cfg_get(s).c_str()) / 100.0f;
+                if (wcscmp(s.key, L"MenuMusic") == 0 && cfg_get(s) == L"0") level = 0;
+            }
+        }
+        bool want = on_play && pic && g_cats[g_cat].outer.empty() && !g_overlay && GetForegroundWindow() == g_hwnd &&
+                    !IsIconic(g_hwnd) && !game_window();
+        ULONGLONG now = GetTickCount64();
+        if (!want) since = 0;
+        else if (!since) since = now;
+        music::set(want && now - since > 900 ? 0.8f * level : 0.0f);
+    }
     g_pic_a += ((pic ? 1.0f : 0.0f) - g_pic_a) * 0.08f;
     if (g_pic_a < 0.004f) g_pic_a = 0;
     if (g_pic_a > 0 && (pic || g_pic.bmp)) {
@@ -2693,7 +3420,13 @@ static void render()
     for (auto& c : g_cats) {
         c.pos += (c.sel - c.pos) * 0.22f;
         if (fabsf(c.sel - c.pos) < 0.002f) c.pos = (float)c.sel;   // land exactly
+        float sub = c.outer.empty() ? 0.0f : 1.0f;
+        c.sub_a += (sub - c.sub_a) * 0.2f;
+        if (fabsf(sub - c.sub_a) < 0.004f) c.sub_a = sub;
     }
+    g_choice_pos += (g_choice_sel - g_choice_pos) * 0.25f;
+    if (fabsf(g_choice_sel - g_choice_pos) < 0.002f) g_choice_pos = (float)g_choice_sel;
+    g_choice_a += ((g_mode == Mode::Choice ? 1.0f : 0.0f) - g_choice_a) * 0.25f;
 
     draw_header();
     if (g_mode == Mode::Updating) {
@@ -2712,7 +3445,9 @@ static void render()
         if (g_mode == Mode::Busy) draw_busy(t);
         if (g_mode == Mode::Controls) draw_controls();
         if (g_mode == Mode::Remap) draw_remap();
+        if (g_mode == Mode::News) draw_news();
     }
+    draw_toast();
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) release_target();
 }
 
@@ -2723,6 +3458,7 @@ static void on_key(Key k)
     if (g_mode == Mode::Updating || g_mode == Mode::Busy) return;   // these finish on their own
     if (g_mode == Mode::Controls) { controls_key(k); return; }
     if (g_mode == Mode::Remap) { remap_key(k); return; }
+    if (g_mode == Mode::News) { news_key((int)k); return; }
     if (g_mode == Mode::Info) {
         if (k == K_LEFT && g_info_page > 0) g_info_page--;
         else if ((k == K_RIGHT || k == K_OK) && g_info_page + 1 < (int)g_info.size()) g_info_page++;
@@ -2770,12 +3506,14 @@ static void on_key(Key k)
     }
     Category& c = g_cats[g_cat];
     switch (k) {
-    case K_LEFT:  if (g_cat > 0) g_cat--; break;
-    case K_RIGHT: if (g_cat + 1 < (int)g_cats.size()) g_cat++; break;
+    // In a sub-list, as on the PS3, Left goes back out; Right does nothing.
+    case K_LEFT:  if (close_sub()) break; if (g_cat > 0) g_cat--; break;
+    case K_RIGHT: if (!c.outer.empty()) break; if (g_cat + 1 < (int)g_cats.size()) g_cat++; break;
     case K_UP:    if (c.sel > 0) c.sel--; break;
     case K_DOWN:  if (c.sel + 1 < (int)c.items.size()) c.sel++; break;
     case K_OK:    c.items[c.sel].act(); break;
     case K_BACK:
+        if (close_sub()) break;
         if (c.sel > 0) c.sel = 0;
         else if (g_overlay) back_to_game();
         break;
@@ -2833,7 +3571,7 @@ static void back_to_game()
 // during the copy anyway, the backup is put back.
 
 static const wchar_t kUpdateHost[] = L"api.github.com";
-static const wchar_t kUpdatePath[] = L"/repos/mpolizel/CHDPS3Recomp/releases/latest";
+static const wchar_t kUpdatePath[] = L"/repos/mpolizel/CHDPS3Recomp/releases?per_page=15";
 
 struct UpdateState {
     std::mutex m;
@@ -2902,11 +3640,23 @@ static std::string json_str(const std::string& j, const std::string& key, size_t
 {
     size_t k = j.find("\"" + key + "\"", from);
     if (k == std::string::npos) return "";
-    size_t q = j.find('"', j.find(':', k) + 1);
-    if (q == std::string::npos) return "";
+    size_t q = j.find_first_not_of(" \t\r\n", j.find(':', k) + 1);
+    if (q == std::string::npos || j[q] != '"') return "";   // null, or not a string
     std::string v;
     for (size_t i = q + 1; i < j.size() && j[i] != '"'; ++i) {
-        if (j[i] == '\\' && i + 1 < j.size()) {
+        if (j[i] == '\\' && i + 5 < j.size() && j[i + 1] == 'u') {   // \uXXXX, as UTF-8
+            unsigned cp = (unsigned)strtoul(j.substr(i + 2, 4).c_str(), nullptr, 16);
+            i += 5;
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 6 < j.size() && j[i + 1] == '\\' && j[i + 2] == 'u') {
+                unsigned lo = (unsigned)strtoul(j.substr(i + 3, 4).c_str(), nullptr, 16);
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                i += 6;
+            }
+            if (cp < 0x80) v += (char)cp;
+            else if (cp < 0x800) { v += (char)(0xC0 | cp >> 6); v += (char)(0x80 | (cp & 63)); }
+            else if (cp < 0x10000) { v += (char)(0xE0 | cp >> 12); v += (char)(0x80 | (cp >> 6 & 63)); v += (char)(0x80 | (cp & 63)); }
+            else { v += (char)(0xF0 | cp >> 18); v += (char)(0x80 | (cp >> 12 & 63)); v += (char)(0x80 | (cp >> 6 & 63)); v += (char)(0x80 | (cp & 63)); }
+        } else if (j[i] == '\\' && i + 1 < j.size()) {
             char e = j[++i];
             v += e == 'n' ? '\n' : e == 'r' ? '\r' : e == 't' ? '\t' : e;
         } else {
@@ -2940,6 +3690,92 @@ static void update_fail(const std::wstring& why)
     g_upd.ok = false;
 }
 
+// The releases newer than this one, newest first, from GitHub's release list
+// (drafts and pre-releases left out). CHD_UPDATE_TEST_JSON=<file> reads that
+// file instead of asking GitHub: for testing the notification and What's new.
+struct Release { std::wstring tag, url; std::string body; };
+
+static std::string fetch_releases(std::wstring& err)
+{
+    wchar_t test[MAX_PATH];
+    if (GetEnvironmentVariableW(L"CHD_UPDATE_TEST_JSON", test, MAX_PATH)) {
+        std::string j;
+        if (FILE* f = _wfopen(test, L"rb")) {
+            char b[4096];
+            for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) j.append(b, n);
+            fclose(f);
+        } else {
+            err = L"Could not read CHD_UPDATE_TEST_JSON.";
+        }
+        return j;
+    }
+    return http_get(kUpdateHost, kUpdatePath, err);
+}
+
+static std::vector<Release> newer_releases(const std::string& j)
+{
+    std::vector<Release> out;
+    const long current = version_value(version_text());
+    std::vector<size_t> starts;
+    for (size_t at = j.find("\"tag_name\""); at != std::string::npos; at = j.find("\"tag_name\"", at + 1)) starts.push_back(at);
+    for (size_t i = 0; i < starts.size(); ++i) {
+        size_t end = i + 1 < starts.size() ? starts[i + 1] : j.size();
+        std::string seg = j.substr(starts[i], end - starts[i]);
+        auto flag = [&](const char* key) {
+            size_t k = seg.find(std::string("\"") + key + "\"");
+            if (k == std::string::npos) return false;
+            size_t v = seg.find_first_not_of(" \t\r\n", seg.find(':', k) + 1);
+            return v != std::string::npos && seg.compare(v, 4, "true") == 0;
+        };
+        if (flag("draft") || flag("prerelease")) continue;
+        Release r;
+        r.tag = widen(json_str(seg, "tag_name"));
+        if (version_value(r.tag) <= current) continue;
+        for (size_t at = 0;;) {
+            std::string u = json_str(seg, "browser_download_url", at, &at);
+            if (u.empty()) break;
+            if (u.size() > 16 && u.compare(u.size() - 16, 16, "-windows-x64.zip") == 0) { r.url = widen(u); break; }
+            ++at;
+        }
+        r.body = json_str(seg, "body");
+        out.push_back(r);
+    }
+    std::sort(out.begin(), out.end(), [](const Release& a, const Release& b) { return version_value(a.tag) > version_value(b.tag); });
+    return out;
+}
+
+// What the last check found (the background one at start, or the menu's).
+struct Available {
+    std::mutex m;
+    std::vector<Release> news;   // newer releases, newest first
+    std::wstring latest, url;    // the newest with a Windows package
+};
+static Available g_avail;
+
+static void set_available(const std::vector<Release>& news)
+{
+    std::lock_guard<std::mutex> lk(g_avail.m);
+    g_avail.news = news;
+    g_avail.latest.clear();
+    g_avail.url.clear();
+    for (const Release& r : news)
+        if (!r.url.empty()) { g_avail.latest = r.tag; g_avail.url = r.url; break; }
+}
+
+static std::wstring skipped_version()
+{
+    wchar_t buf[64] = {};
+    GetPrivateProfileStringW(L"Update", L"Skip", L"", buf, 64, g_ini.c_str());
+    return buf;
+}
+
+static std::wstring update_available()
+{
+    std::lock_guard<std::mutex> lk(g_avail.m);
+    if (g_avail.latest.empty() || g_avail.latest == skipped_version()) return L"";
+    return g_avail.latest;
+}
+
 static void check_for_updates()
 {
     {
@@ -2954,26 +3790,275 @@ static void check_for_updates()
     g_mode = Mode::Updating;
     std::thread([] {
         std::wstring err;
-        std::string j = http_get(kUpdateHost, kUpdatePath, err);
+        std::string j = fetch_releases(err);
         if (!err.empty()) { update_fail(err); return; }
-        std::string tag = json_str(j, "tag_name");
-        std::string url;
-        for (size_t at = 0;;) {
-            std::string u = json_str(j, "browser_download_url", at, &at);
-            if (u.empty()) break;
-            if (u.size() > 16 && u.compare(u.size() - 16, 16, "-windows-x64.zip") == 0) { url = u; break; }
-            ++at;
-        }
-        std::string notes = json_str(j, "body");
+        if (j.find('[') == std::string::npos) { update_fail(L"GitHub did not send the list of versions."); return; }
+        std::vector<Release> news = newer_releases(j);
+        set_available(news);
         std::lock_guard<std::mutex> lk(g_upd.m);
-        g_upd.latest = widen(tag);
-        g_upd.url = widen(url);
-        g_upd.notes = widen(notes.substr(0, 600));
+        g_upd.latest = version_text();
+        for (const Release& r : news) if (!r.url.empty()) { g_upd.latest = r.tag; g_upd.url = r.url; break; }
+        if (g_upd.url.empty() && !news.empty()) g_upd.latest = news.front().tag;   // newer, but no package yet
         g_upd.busy = false;
         g_upd.finished = true;
-        g_upd.ok = !tag.empty();
-        if (tag.empty()) g_upd.error = L"GitHub did not say which version is the latest.";
+        g_upd.ok = true;
     }).detach();
+}
+
+// ---- the notification and What's new
+//
+// As the PS3's notifications: a check at start that finds a newer version
+// (not one the player chose to skip) slides a notice into the top right for a
+// few seconds, and a dot stays on System. System > Check for updates then
+// shows What's new -- every release since this one, from GitHub's release
+// notes, wrapped to the panel and scrolled -- with Update now, Later and Skip
+// this version (launcher.ini [Update] Skip; Check for updates still offers it).
+
+struct Toast { wchar_t icon = 0; std::wstring title, text; bool pending = false; ULONGLONG start = 0; };
+static Toast g_toast;
+static std::mutex g_toast_m;
+
+static void notify(wchar_t icon, const std::wstring& title, const std::wstring& text)
+{
+    std::lock_guard<std::mutex> lk(g_toast_m);
+    g_toast.icon = icon; g_toast.title = title; g_toast.text = text;
+    g_toast.pending = true; g_toast.start = 0;
+}
+
+static void start_update_check()
+{
+    for (const Setting& s : g_settings)
+        if (wcscmp(s.key, L"CheckUpdates") == 0 && cfg_get(s) == L"0") return;
+    std::thread([] {
+        std::wstring err;
+        std::string j = fetch_releases(err);
+        if (!err.empty() || j.empty()) return;   // offline: nothing to say
+        set_available(newer_releases(j));
+        std::wstring v = update_available();
+        if (!v.empty()) {
+            if (v[0] == L'v' || v[0] == L'V') v = v.substr(1);
+            notify(0xE895, L"Update available", L"Version " + v + L"  ·  System > Check for updates");
+        }
+    }).detach();
+}
+
+static void draw_toast()
+{
+    std::lock_guard<std::mutex> lk(g_toast_m);
+    if (g_toast.pending) {   // shown once the menu is on screen
+        if (g_mode != Mode::Menu || g_overlay || !IsWindowVisible(g_hwnd) || IsIconic(g_hwnd)) return;
+        g_toast.pending = false;
+        g_toast.start = GetTickCount64();
+    }
+    if (!g_toast.start) return;
+    float e = (GetTickCount64() - g_toast.start) / 1000.0f;
+    if (e > 7.0f) { g_toast.start = 0; return; }
+    float in = std::min(1.0f, e / 0.35f), out = e > 6.4f ? std::max(0.0f, 1 - (e - 6.4f) / 0.6f) : 1.0f;
+    float a = in * out, ease = 1 - (1 - in) * (1 - in);
+    const float w = 420, h = 70, x = 1280 - 32 - w + (1 - ease) * 60, y = 22;
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 10, 10);
+    color(T->panel.r, T->panel.g, T->panel.b, 0.96f * a);
+    g_rt->FillRoundedRectangle(rr, g_brush);
+    color(T->tint.r, T->tint.g, T->tint.b, 0.45f * a);
+    g_rt->DrawRoundedRectangle(rr, g_brush, 1.2f);
+    color(T->tint.r, T->tint.g, T->tint.b, a);
+    text(std::wstring(1, g_toast.icon), f_icon_item, x + 14, y + 10, 52, 52);
+    color(1, 1, 1, a);
+    text(g_toast.title, f_body, x + 70, y + 12, w - 84, 26);
+    color(1, 1, 1, 0.75f * a);
+    text(g_toast.text, f_small, x + 70, y + 38, w - 84, 24);
+}
+
+// What's new, as lines to draw: the release notes' Markdown made plain.
+// The intro (what the package is) and "Updating" (how to update by hand) are
+// left out: the launcher does that part.
+struct NewsLine { int kind; int level; std::wstring text; };   // kind 0 version, 1 heading, 2 bullet, 3 paragraph
+static std::vector<NewsLine> g_news;
+static std::wstring g_news_latest;
+static float g_news_scroll = 0, g_news_scroll_pos = 0;
+static int g_news_btn = 0;
+
+static std::wstring plain(const std::string& t)
+{
+    std::string o;
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t.compare(i, 2, "**") == 0 || t.compare(i, 2, "__") == 0) { ++i; continue; }
+        if (t[i] == '`') continue;
+        if (t[i] == '[') {   // [text](url) -> text
+            size_t c = t.find("](", i);
+            size_t e = c == std::string::npos ? c : t.find(')', c);
+            if (c != std::string::npos && e != std::string::npos) { o += t.substr(i + 1, c - i - 1); i = e; continue; }
+        }
+        o += t[i];
+    }
+    return widen(o);
+}
+
+static void build_news(const std::vector<Release>& news)
+{
+    g_news.clear();
+    int shown = 0;
+    for (const Release& r : news) {
+        if (++shown > 5) break;
+        std::wstring v = r.tag;
+        if (!v.empty() && (v[0] == L'v' || v[0] == L'V')) v = v.substr(1);
+        g_news.push_back({0, 0, L"Version " + v});
+        bool skip = true;   // until the first heading
+        size_t pos = 0;
+        while (pos <= r.body.size()) {
+            size_t nl = r.body.find('\n', pos);
+            std::string line = r.body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            pos = nl == std::string::npos ? r.body.size() + 1 : nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t ind = line.find_first_not_of(' ');
+            if (ind == std::string::npos) continue;
+            std::string t = line.substr(ind);
+            if (t[0] == '#') {
+                size_t n = t.find_first_not_of("# ");
+                std::string name = n == std::string::npos ? "" : t.substr(n);
+                skip = name.find("Updating") != std::string::npos || name.empty();
+                if (!skip) g_news.push_back({1, 0, plain(name)});
+                continue;
+            }
+            if (skip) continue;
+            if (t.compare(0, 2, "> ") == 0) t = t.substr(2);
+            if (t.compare(0, 2, "- ") == 0 || t.compare(0, 2, "* ") == 0)
+                g_news.push_back({2, (int)std::min<size_t>(ind / 2, 2), plain(t.substr(2))});
+            else
+                g_news.push_back({3, 0, plain(t)});
+        }
+    }
+    g_news_scroll = g_news_scroll_pos = 0;
+    g_news_btn = 0;
+}
+
+static void open_news()
+{
+    std::vector<Release> news;
+    {
+        std::lock_guard<std::mutex> lk(g_avail.m);
+        news = g_avail.news;
+        g_news_latest = g_avail.latest;
+    }
+    build_news(news);
+    g_mode = Mode::News;
+}
+
+static void open_update()
+{
+    if (!update_available().empty()) { open_news(); return; }
+    check_for_updates();
+}
+
+static const float kNewsX = 150, kNewsY = 50, kNewsW = 980, kNewsH = 620;
+static const float kNewsTop = kNewsY + 108, kNewsBottom = kNewsY + kNewsH - 112;
+static D2D1_RECT_F g_news_btn_r[3];   // where the buttons are, for the mouse
+
+// Lays the lines out from y0, each wrapped to the panel's width; returns the
+// height they take.
+static float layout_news(float y0, bool draw)
+{
+    float y = y0;
+    const float lx = kNewsX + 44, lw = kNewsW - 88 - 16;
+    for (size_t i = 0; i < g_news.size(); ++i) {
+        const NewsLine& l = g_news[i];
+        IDWriteTextFormat* f = l.kind == 0 ? f_h1 : f_body;
+        float indent = l.kind == 2 ? 26.0f + 24.0f * l.level : 0.0f;
+        if (l.kind == 0 && i > 0) y += 22;
+        if (l.kind == 1) y += 10;
+        float hgt = text_height(l.text, f, lw - indent);
+        if (draw && y + hgt > kNewsTop - 40 && y < kNewsBottom + 40) {
+            if (l.kind == 0) color(1, 1, 1);
+            else if (l.kind == 1) accent(0.95f);
+            else color(1, 1, 1, 0.85f);
+            if (l.kind == 2) text(l.level ? L"–" : L"•", f, lx + indent - 18, y, 18, hgt);
+            text(l.text, f, lx + indent, y, lw - indent, hgt + 4);
+        }
+        y += hgt + (l.kind == 0 ? 8 : 6);
+    }
+    return y - y0;
+}
+
+static void draw_news()
+{
+    const float x = kNewsX, y = kNewsY, w = kNewsW, h = kNewsH;
+    dim(0.6f);
+    panel(x, y, w, h);
+    color(1, 1, 1);
+    std::wstring v = g_news_latest;
+    if (!v.empty() && (v[0] == L'v' || v[0] == L'V')) v = v.substr(1);
+    text(L"What's new", f_h1, x + 44, y + 30, w - 88, 36);
+    color(1, 1, 1, 0.65f);
+    text(L"Version " + v + L" is available; you have " + version_text() + L". Your saves, settings, licences and DLC "
+         L"are kept, and a copy of your saves is made first.", f_small, x + 44, y + 70, w - 88, 24);
+
+    // the notes, wrapped to the panel and scrolled inside it
+    float total = layout_news(0, false), view = kNewsBottom - kNewsTop;
+    float max_scroll = std::max(0.0f, total - view);
+    g_news_scroll = std::clamp(g_news_scroll, 0.0f, max_scroll);
+    g_news_scroll_pos += (g_news_scroll - g_news_scroll_pos) * 0.3f;
+    g_rt->PushAxisAlignedClip(D2D1::RectF(x + 20, kNewsTop, x + w - 20, kNewsBottom), D2D1_ANTIALIAS_MODE_ALIASED);
+    layout_news(kNewsTop - g_news_scroll_pos, true);
+    g_rt->PopAxisAlignedClip();
+    if (max_scroll > 0) {   // where in the notes we are
+        float bar_h = view * view / total, bar_y = kNewsTop + (view - bar_h) * (g_news_scroll_pos / max_scroll);
+        color(1, 1, 1, 0.12f);
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + w - 30, kNewsTop, x + w - 26, kNewsBottom), 2, 2), g_brush);
+        color(T->tint.r, T->tint.g, T->tint.b, 0.8f);
+        g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + w - 30, bar_y, x + w - 26, bar_y + bar_h), 2, 2), g_brush);
+    }
+
+    // Update now / Later / Skip this version
+    const wchar_t* labels[3] = {L"Update now", L"Later", L"Skip this version"};
+    float bx = x + 44, by = y + h - 98;
+    for (int i = 0; i < 3; ++i) {
+        float bw = i == 2 ? 210.0f : 160.0f;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(bx, by, bx + bw, by + 42), 8, 8);
+        g_news_btn_r[i] = rr.rect;
+        if (i == g_news_btn) {
+            color(T->tint.r, T->tint.g, T->tint.b, 0.35f);
+            g_rt->FillRoundedRectangle(rr, g_brush);
+        }
+        color(1, 1, 1, i == g_news_btn ? 0.9f : 0.3f);
+        g_rt->DrawRoundedRectangle(rr, g_brush, 1.2f);
+        color(1, 1, 1, i == g_news_btn ? 1.0f : 0.7f);
+        f_body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        text(labels[i], f_body, bx, by + 9, bw, 26);
+        f_body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        bx += bw + 16;
+    }
+    accent(0.85f);
+    text(L"↑ ↓  Scroll      ← →  Choose      Enter / A  Select      Esc / B  Later", f_small, x + 44, y + h - 44, w - 88, 24);
+}
+
+static void apply_update();
+
+static void news_key(int k)
+{
+    switch ((Key)k) {
+    case K_UP:    g_news_scroll -= 90; break;
+    case K_DOWN:  g_news_scroll += 90; break;
+    case K_LEFT:  if (g_news_btn > 0) g_news_btn--; break;
+    case K_RIGHT: if (g_news_btn < 2) g_news_btn++; break;
+    case K_BACK:  g_mode = Mode::Menu; break;
+    case K_OK:
+        if (g_news_btn == 0) {
+            std::wstring url, latest;
+            { std::lock_guard<std::mutex> lk(g_avail.m); url = g_avail.url; latest = g_avail.latest; }
+            if (url.empty()) { message(L"Update", L"This version has no Windows package yet."); return; }
+            { std::lock_guard<std::mutex> lk(g_upd.m); g_upd.url = url; g_upd.latest = latest; }
+            apply_update();
+        } else if (g_news_btn == 1) {
+            g_mode = Mode::Menu;
+        } else {
+            WritePrivateProfileStringW(L"Update", L"Skip", g_news_latest.c_str(), g_ini.c_str());
+            g_mode = Mode::Menu;
+            message(L"Version skipped", L"You won't be notified about this version again. System > Check for updates "
+                    L"still offers it, and the next version is announced as usual.");
+        }
+        break;
+    default: break;
+    }
 }
 
 static bool run_hidden(const std::wstring& cmd, DWORD wait_ms)
@@ -3311,12 +4396,8 @@ static void poll_update()
     } else if (url.empty()) {
         message(L"Update", L"Version " + latest + L" is out, but it has no Windows package yet.");
     } else {
-        std::wstring first;
-        for (wchar_t ch : notes) { if (ch == L'\n' && first.size() > 200) break; first += ch; }
-        confirm(L"Update to " + latest + L"?",
-                L"You have " + current + L". Your saves, settings, licences and DLC are kept, and a copy of "
-                L"your saves is made first. The game is then rebuilt where it changed, which takes a few minutes.",
-                [] { apply_update(); });
+        open_news();   // the manual check offers a skipped version too
+        g_news_latest = latest;
     }
 }
 
@@ -3481,12 +4562,22 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_LBUTTONDOWN: {
         if (g_mode == Mode::Message) { g_mode = Mode::Menu; return 0; }
+        if (g_mode == Mode::News) {   // What's new: its three buttons
+            float x, y;
+            to_design(lp, x, y);
+            for (int i = 0; i < 3; ++i) {
+                const D2D1_RECT_F& b = g_news_btn_r[i];
+                if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) { g_news_btn = i; news_key(K_OK); }
+            }
+            return 0;
+        }
         if (g_mode != Mode::Menu) return 0;
         float x, y;
         to_design(lp, x, y);
         for (const auto& hb : g_hits) {
             if (x < hb.r.left || x > hb.r.right || y < hb.r.top || y > hb.r.bottom) continue;
-            if (hb.item < 0) { g_cat = hb.cat; }
+            if (hb.item == -2) { close_sub(); }   // the stacked icons of a sub-list
+            else if (hb.item < 0) { g_cat = hb.cat; }
             else if (g_cats[g_cat].sel == hb.item) { on_key(K_OK); }
             else { g_cats[g_cat].sel = hb.item; }
             break;
@@ -3550,6 +4641,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show)
     create_formats();
     build_menu();
     g_cat_pos = (float)g_cat;
+    if (!want_settings) start_update_check();
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndproc;

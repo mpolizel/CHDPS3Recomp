@@ -113,8 +113,13 @@ def main():
 
     # ps3recomp: its tracked files as they are in the working copy, which is the
     # pinned commit with our patch applied (checked: every patched file differs).
+    # Files the patch adds (libs/network/rpcn/) are marked with `git add -N`, so
+    # they show as " A", are in ls-files and in `git diff`.
     sub = os.path.join(ROOT, "ext", "ps3recomp")
-    patched = [l[3:] for l in run("git", "-C", sub, "status", "--porcelain").splitlines() if l.startswith(" M")]
+    patched = [l[3:] for l in run("git", "-C", sub, "status", "--porcelain").splitlines()
+               if l.startswith(" M") or l.startswith(" A")]
+    if any(l.startswith("??") and "libs/" in l for l in run("git", "-C", sub, "status", "--porcelain").splitlines()):
+        print("warning: ext/ps3recomp has untracked files under libs/; `git add -N` them if the patch adds them")
     expected = sorted(set(re.findall(r"^diff --git a/(\S+)", open(os.path.join(
         ROOT, "patches", "ps3recomp", "0001-chd-resc-present-and-x16.patch"), encoding="utf-8").read(), re.M)))
     if sorted(patched) != expected:
