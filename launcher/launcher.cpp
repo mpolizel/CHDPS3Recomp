@@ -538,6 +538,14 @@ struct Category {
 
 enum class Mode { Menu, Installing, Message, Confirm, Choice, Updating, Info, Host, Text, Busy, Controls, Remap, News };
 static Mode g_mode = Mode::Menu;
+enum Key { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK, K_X, K_Y };
+static void on_key(Key k);
+// The mouse: each frame the screen on top lists what a click does where
+// (checked last to first, so what is drawn over wins); a click anywhere else
+// on a dialog does nothing. Right-click is Back, as Esc / B.
+struct Btn { D2D1_RECT_F r; std::function<void()> f; };
+static std::vector<Btn> g_btns;
+static float g_mx = -1, g_my = -1;   // the pointer, in the 1280x720 design space
 static std::vector<Category> g_cats;
 static int g_cat = 0;
 static float g_cat_pos = 0;
@@ -1253,6 +1261,35 @@ static void play_online(const std::wstring& server)
 // "How online play works": pages, Left/Right to turn.
 static std::vector<std::pair<std::wstring, std::wstring>> g_info;
 static int g_info_page = 0;
+static std::vector<std::pair<std::wstring, std::wstring>> g_info_links;   // About: label, address
+
+// System > About: who makes the port, where its code is, and thanks.
+static void show_about()
+{
+    g_info = {
+        {L"Castlevania: Harmony of Despair PS3 Recomp " + version_text(),
+         L"This port is made by mpolizel. The game isn't emulated: its PS3 code is translated into native "
+         L"Windows code (a static recompilation) and built on your PC from your own copy of the game. No game "
+         L"data or keys are included.\n\n"
+         L"It is one of a series of recomps, from Super Nintendo games such as Super Castlevania IV and Donkey "
+         L"Kong Country to the PS2 and the PS4. All of them, with their source code, are on GitHub at "
+         L"github.com/mpolizel.\n\n"
+         L"If you enjoy them, you can support the work at buymeacoffee.com/mpolizel. Thank you!"},
+        {L"Thanks",
+         L"•  ps3recomp, the PS3 static recompiler this port is built with, and psnr, the matchmaking server "
+         L"used by Direct connection: sp00nznet and their contributors.\n"
+         L"•  RPCN, the PSN stand-in made for RPCS3: RipleyTom and the RPCS3 team.\n"
+         L"•  SDL2, for controllers; FFmpeg's ATRAC3 decoder, for the menu music; llvm-mingw, CMake and Ninja, "
+         L"which build the game on your PC.\n"
+         L"•  Everyone who reports problems and tests new versions.\n\n"
+         L"Castlevania: Harmony of Despair is © Konami Digital Entertainment. This project is not affiliated "
+         L"with Konami or Sony."},
+    };
+    g_info_page = 0;
+    g_info_links = {{L"Source code on GitHub", L"https://github.com/mpolizel"},
+                    {L"Buy me a coffee", L"https://buymeacoffee.com/mpolizel"}};
+    g_mode = Mode::Info;
+}
 
 static void show_online_help()
 {
@@ -1302,6 +1339,7 @@ static void show_online_help()
          L"forwards the ports (page 3), and their Windows Firewall allows the server."},
     };
     g_info_page = 0;
+    g_info_links.clear();
     g_mode = Mode::Info;
 }
 
@@ -1747,6 +1785,7 @@ static void show_rpcn_help()
          L"Some providers' networks (CGNAT) still block it: then use Direct connection over a VPN."},
     };
     g_info_page = 0;
+    g_info_links.clear();
     g_mode = Mode::Info;
 }
 
@@ -1965,12 +2004,8 @@ static void build_menu()
         {L"Support the project", 0xEB51, [] { return std::wstring(L"buymeacoffee.com/mpolizel"); },
          [] { open_path(L"https://buymeacoffee.com/mpolizel"); }},
         {L"About", 0xE946, [] {
-            return L"Castlevania: Harmony of Despair PS3 Recomp " + version_text() + L". Windows only.";
-        }, [] {
-            message(L"About", L"Castlevania: Harmony of Despair PS3 Recomp " + version_text() +
-                    L"\nA static recompilation built with ps3recomp. No game data or keys are included: "
-                    L"the game is built on your PC from your own copy.\nNot affiliated with Konami or Sony.");
-        }},
+            return L"Who makes this port, its source code, and thanks. Version " + version_text() + L".";
+        }, show_about},
         {L"Quit", 0xE7E8, [] { return std::wstring(L"Close the launcher"); }, [] { PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }},
     }});
     if (!game_installed()) goto_category(L"Installation");
@@ -2269,6 +2304,64 @@ static float text_height(const std::wstring& s, IDWriteTextFormat* f, float w)
     return m.height;
 }
 
+// The width s takes on one line.
+static float text_width(const std::wstring& s, IDWriteTextFormat* f)
+{
+    IDWriteTextLayout* l = nullptr;
+    if (FAILED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 4000, 100, &l))) return 10.0f * s.size();
+    DWRITE_TEXT_METRICS m{};
+    l->GetMetrics(&m);
+    l->Release();
+    return m.widthIncludingTrailingWhitespace;
+}
+
+static bool hovered(const D2D1_RECT_F& r) { return g_mx >= r.left && g_mx <= r.right && g_my >= r.top && g_my <= r.bottom; }
+
+static void accent(float a);
+
+// A footer of key hints. The ones with a key are buttons too: clicking one
+// does what the key does, and the pointer over it lights it.
+struct Hint { std::wstring s; int key; };   // key -1: a hint only
+static void hints(const std::vector<Hint>& hs, float x, float y, float a = 0.9f, bool live = true)
+{
+    for (const Hint& h : hs) {
+        float w = text_width(h.s, f_small);
+        D2D1_RECT_F r = D2D1::RectF(x - 8, y - 3, x + w + 8, y + 26);
+        bool button = live && h.key >= 0;
+        if (button && hovered(r)) {
+            color(1, 1, 1, 0.12f);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), g_brush);
+        }
+        if (button) accent(a); else color(1, 1, 1, a * 0.6f);
+        text(h.s, f_small, x, y, w + 4, 24);
+        if (button) { Key k = (Key)h.key; g_btns.push_back({r, [k] { on_key(k); }}); }
+        x += w + 34;
+    }
+}
+
+// A row of buttons (What's new, About): the one under `sel` lit.
+static void button_row(const std::vector<std::wstring>& labels, int sel, float x, float y,
+                       const std::function<void(int)>& click)
+{
+    for (int i = 0; i < (int)labels.size(); ++i) {
+        float bw = std::max(160.0f, text_width(labels[i], f_body) + 48);
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + bw, y + 42), 8, 8);
+        bool lit = i == sel || hovered(rr.rect);
+        if (lit) {
+            color(T->tint.r, T->tint.g, T->tint.b, i == sel ? 0.35f : 0.2f);
+            g_rt->FillRoundedRectangle(rr, g_brush);
+        }
+        color(1, 1, 1, lit ? 0.9f : 0.3f);
+        g_rt->DrawRoundedRectangle(rr, g_brush, 1.2f);
+        color(1, 1, 1, lit ? 1.0f : 0.7f);
+        f_body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        text(labels[i], f_body, x, y + 9, bw, 26);
+        f_body->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        g_btns.push_back({rr.rect, [click, i] { click(i); }});
+        x += bw + 16;
+    }
+}
+
 static void draw_waves(float t)
 {
     // Three ribbons of summed sines drifting at different speeds.
@@ -2419,8 +2512,8 @@ static void draw_sub(Category& c, float t)
         g_hits.push_back({D2D1::RectF(list_x - 10, y - 4, list_x + 780, y + (sel ? 90 : 52)), g_cat, (int)i});
     }
 
-    color(1, 1, 1, 0.5f);
-    text(L"↑ ↓  Move      Enter / A  Select      ← / Esc / B  Back", f_small, 40, 720 - 44, 900, 24);
+    hints({{L"↑ ↓  Move", -1}, {L"Enter / A  Select", -1}, {L"← / Esc / B  Back", K_BACK}}, 40, 720 - 44, 0.75f,
+          g_mode == Mode::Menu);
 }
 
 static void draw_menu(float t)
@@ -2506,8 +2599,8 @@ static void draw_menu(float t)
         g_hits.push_back({D2D1::RectF(item_x - 22, y - 10, item_x + 780, y + (sel ? 92 : 52)), g_cat, (int)i});
     }
 
-    color(1, 1, 1, 0.5f);
-    text(L"← → ↑ ↓  Move      Enter / A  Select      Esc / B  Back", f_small, 40, 720 - 44, 900, 24);
+    hints({{L"← → ↑ ↓  Move", -1}, {L"Enter / A  Select", -1}, {L"Esc / B  Back", K_BACK}}, 40, 720 - 44, 0.75f,
+          g_mode == Mode::Menu);
 }
 
 static void panel(float x, float y, float w, float h)
@@ -2575,9 +2668,8 @@ static void draw_installing()
         text(s, f_mono, x + 40, ly, w - 80, 18);
         ly += 19;
     }
-    color(1, 1, 1, 0.55f);
-    text(L"You can keep using your PC. Esc / B stops the installation; it resumes from the same step next time.",
-         f_small, x + 40, y + h - 44, w - 80, 24);
+    hints({{L"You can keep using your PC. Stopped, it resumes from the same step next time.", -1},
+           {L"Esc / B  Stop", K_BACK}}, x + 40, y + h - 44, 0.9f, g_mode == Mode::Installing);
 }
 
 static void draw_dialog(bool with_choice)
@@ -2590,8 +2682,8 @@ static void draw_dialog(bool with_choice)
     text(g_msg_title, f_h1, x + 40, y + 34, w - 80, 36);
     color(1, 1, 1, 0.88f);
     text(g_msg_text, f_body, x + 40, y + 88, w - 80, 130);
-    color(std::min(1.0f, T->tint.r + 0.06f), std::min(1.0f, T->tint.g + 0.06f), std::min(1.0f, T->tint.b + 0.06f), 0.9f);
-    text(with_choice ? L"Enter / A  Yes        Esc / B  No" : L"Enter / A  OK", f_small, x + 40, y + h - 46, w - 80, 24);
+    if (with_choice) hints({{L"Enter / A  Yes", K_OK}, {L"Esc / B  No", K_BACK}}, x + 40, y + h - 46);
+    else hints({{L"Enter / A  OK", K_OK}}, x + 40, y + h - 46);
 }
 
 // A setting's choices, as on the PS3: a dark column slides in on the right,
@@ -2607,15 +2699,20 @@ static void draw_choice()
     color(T->tint.r, T->tint.g, T->tint.b, 0.35f * a);
     g_rt->DrawLine(D2D1::Point2F(x0, -10), D2D1::Point2F(x0, 730), g_brush, 1.2f);
     int current = setting_index(s);
+    // a click beside the column closes it; on a choice, picks it (on the lit one, sets it)
+    g_btns.push_back({D2D1::RectF(-2000, -2000, x0, 4000), [] { on_key(K_BACK); }});
     for (size_t i = 0; i < s.values.size(); ++i) {
         float rel = (float)i - g_choice_pos;
         float y = mid + 8 + rel * row;
         if (y < 70 || y > 640) continue;
         bool sel = (int)i == g_choice_sel;
-        if (sel) {
-            color(T->tint.r, T->tint.g, T->tint.b, 0.16f * a);
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0 + 14, y - 6, x0 + 480, y + 36), 8, 8), g_brush);
+        D2D1_RECT_F rr = D2D1::RectF(x0 + 14, y - 6, x0 + 480, y + 36);
+        if (sel || hovered(rr)) {
+            color(T->tint.r, T->tint.g, T->tint.b, (sel ? 0.16f : 0.08f) * a);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 8, 8), g_brush);
         }
+        int idx = (int)i;
+        g_btns.push_back({rr, [idx] { if (g_choice_sel == idx) on_key(K_OK); else g_choice_sel = idx; }});
         color(1, 1, 1, a * (sel ? 1.0f : std::max(0.25f, 0.65f - 0.1f * fabsf(rel))));
         text(s.values[i].second, f_body, x0 + 60, y, 420, 30);
         if ((int)i == current) {
@@ -2642,12 +2739,20 @@ static void draw_info()
     color(1, 1, 1);
     text(pg.first, f_h1, x + 44, y + 36, w - 88, 36);
     color(1, 1, 1, 0.9f);
-    text(pg.second, f_body, x + 44, y + 96, w - 88, h - 170);
-    accent(0.9f);
-    wchar_t foot[128];
-    swprintf(foot, 128, L"Page %d of %d      ← →  Turn the page      Enter / A  Next      Esc / B  Close",
-             g_info_page + 1, (int)g_info.size());
-    text(foot, f_small, x + 44, y + h - 48, w - 88, 24);
+    text(pg.second, f_body, x + 44, y + 96, w - 88, h - (g_info_page == 0 && !g_info_links.empty() ? 220 : 170));
+    if (g_info_page == 0 && !g_info_links.empty()) {   // About: its links, X / C and Y / F
+        std::vector<std::wstring> labels;
+        for (size_t i = 0; i < g_info_links.size(); ++i)
+            labels.push_back(std::wstring(i == 0 ? L"X / C   " : L"Y / F   ") + g_info_links[i].first);
+        button_row(labels, -1, x + 44, y + h - 108, [](int i) { on_key(i == 0 ? K_X : K_Y); });
+    }
+    int n = (int)g_info.size();
+    std::vector<Hint> hs;
+    if (n > 1) hs.push_back({L"Page " + std::to_wstring(g_info_page + 1) + L" of " + std::to_wstring(n), -1});
+    if (g_info_page > 0) hs.push_back({L"←  Previous", K_LEFT});
+    if (g_info_page + 1 < n) hs.push_back({L"→ / Enter / A  Next", K_OK});
+    hs.push_back({L"Esc / B  Close", K_BACK});
+    hints(hs, x + 44, y + h - 48);
 }
 
 static void draw_host()
@@ -2727,9 +2832,8 @@ static void draw_host()
         color(1, 1, 1, 0.85f);
         text(g_on.note, f_body, lx, cy, lw, 26);
     }
-    accent(0.9f);
-    text(L"Enter / A  Play as host      X / C  Copy the IP      Y / F  Allow in Firewall      Esc / B  Back",
-         f_small, lx, y + h - 66, lw, 24);
+    hints({{L"Enter / A  Play as host", K_OK}, {L"X / C  Copy the IP", K_X}, {L"Y / F  Allow in Firewall", K_Y},
+           {L"Esc / B  Back", K_BACK}}, lx, y + h - 66);
     color(1, 1, 1, 0.5f);
     text(L"The server keeps running while the launcher is open (Stop hosting ends it). Help: Online > Direct connection > How it works.",
          f_small, lx, y + h - 40, lw, 24);
@@ -2753,8 +2857,8 @@ static void draw_text_entry(float t)
     color(1, 1, 1);
     std::wstring shown = g_te.secret ? std::wstring(g_te.value.size(), L'•') : g_te.value;
     text(shown + (caret ? L"|" : L" "), f_item, x + 56, y + 165, w - 112, 52);
-    accent(0.9f);
-    text(L"Type it      Ctrl+V / X  Paste      Enter / A  OK      Esc / B  Cancel", f_small, x + 40, y + h - 48, w - 80, 24);
+    hints({{L"Type it", -1}, {L"Ctrl+V / X  Paste", K_X}, {L"Enter / A  OK", K_OK}, {L"Esc / B  Cancel", K_BACK}},
+          x + 40, y + h - 48);
 }
 
 static void draw_busy(float t)
@@ -2770,8 +2874,6 @@ static void draw_busy(float t)
     int dots = (int)(t * 3) % 4;
     text(std::wstring(dots, L'•'), f_body, x + 40, y + h - 48, 100, 24);
 }
-
-enum Key { K_LEFT, K_RIGHT, K_UP, K_DOWN, K_OK, K_BACK, K_X, K_Y };
 
 // ------------------------------------------------------------- controls
 //
@@ -3281,9 +3383,16 @@ static void draw_controls()
     for (int i = 0; i < n; ++i, ry += row) {
         if (i == 4) ry += 14;   // a gap between the players and the devices
         bool sel = i == g_ctl_sel;
-        if (sel) {
-            color(1, 1, 1, 0.12f);
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 30, ry - 4, x + w - 30, ry + row - 8), 8, 8), g_brush);
+        D2D1_RECT_F rr = D2D1::RectF(x + 30, ry - 4, x + w - 30, ry + row - 8);
+        if (sel || hovered(rr)) {
+            color(1, 1, 1, sel ? 0.12f : 0.06f);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 8, 8), g_brush);
+        }
+        // a click picks the row; on the picked one it does what Enter does,
+        // and on a player's ‹ or › it goes that way through the list
+        g_btns.push_back({rr, [i] { if (g_ctl_sel == i) on_key(K_OK); else g_ctl_sel = i; }});
+        if (sel && i < 4) {
+            g_btns.push_back({D2D1::RectF(x + 450, rr.top, x + 520, rr.bottom), [] { on_key(K_LEFT); }});
         }
         std::wstring label, value;
         if (i < 4) {
@@ -3314,9 +3423,8 @@ static void draw_controls()
         help = L"Which button of this controller is each button of the PS3 pad. Every controller of this model uses it.";
     if (!sdl::ok) help += L" (SDL2.dll is missing beside the launcher, so only Xbox controllers are listed.)";
     text(help, f_small, x + 50, y + h - 112, w - 100, 60);
-    accent(0.9f);
-    text(L"← →  Change      Enter / A  Choose      Esc / B  Back      Changes apply the next time the game starts.",
-         f_small, x + 50, y + h - 46, w - 100, 24);
+    hints({{L"← →  Change", -1}, {L"Enter / A  Choose", -1}, {L"Esc / B  Back", K_BACK},
+           {L"Changes apply the next time the game starts.", -1}}, x + 50, y + h - 46);
 }
 
 static void draw_remap()
@@ -3331,10 +3439,12 @@ static void draw_remap()
     float lx = x + 620, lw = w - 660, row = 24.5f, ry = y + 80;
     for (int i = 0; i <= n; ++i, ry += row) {
         bool sel = i == g_remap_sel;
-        if (sel) {
-            color(1, 1, 1, g_capturing ? 0.22f : 0.12f);
-            g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(lx - 10, ry - 1, lx + lw, ry + row - 1), 6, 6), g_brush);
+        D2D1_RECT_F rr = D2D1::RectF(lx - 10, ry - 1, lx + lw, ry + row - 1);
+        if (sel || (!g_capturing && hovered(rr))) {
+            color(1, 1, 1, sel ? (g_capturing ? 0.22f : 0.12f) : 0.06f);
+            g_rt->FillRoundedRectangle(D2D1::RoundedRect(rr, 6, 6), g_brush);
         }
+        if (!g_capturing) g_btns.push_back({rr, [i] { if (g_remap_sel == i) on_key(K_OK); else g_remap_sel = i; }});
         if (i == n) {
             color(1, 1, 1, sel ? 1.0f : 0.7f);
             text(L"Restore the defaults", f_small, lx, ry + 2, lw, 22);
@@ -3355,9 +3465,8 @@ static void draw_remap()
         hint = L"Pick a button of the PS3 pad, then press the " +
                std::wstring(g_remap_kb ? L"key" : L"button") + L" you want for it. If another button had it, the two swap.";
     text(hint, f_body, x + 60, y + 540, 520, 60);
-    accent(0.9f);
-    text(L"↑ ↓  Choose      Enter / A  Change      Esc / B  Back      Changes apply the next time the game starts.",
-         f_small, x + 44, y + h - 42, w - 88, 24);
+    hints({{L"↑ ↓  Choose", -1}, {L"Enter / A  Change", -1}, {L"Esc / B  Back", K_BACK},
+           {L"Changes apply the next time the game starts.", -1}}, x + 44, y + h - 42, 0.9f, !g_capturing);
 }
 
 static void render()
@@ -3369,6 +3478,7 @@ static void render()
         if (idx != g_theme_drawn || !g_bg) { T = &kThemes[idx]; make_background(); g_theme_drawn = idx; }
     }
     float t = (GetTickCount() - g_t0) / 1000.0f;
+    g_btns.clear();   // the screens below list their buttons again as they draw
     g_rt->BeginDraw();
     D2D1_SIZE_F sz = g_rt->GetSize();
     g_w = sz.width; g_h = sz.height;
@@ -3460,7 +3570,9 @@ static void on_key(Key k)
     if (g_mode == Mode::Remap) { remap_key(k); return; }
     if (g_mode == Mode::News) { news_key((int)k); return; }
     if (g_mode == Mode::Info) {
-        if (k == K_LEFT && g_info_page > 0) g_info_page--;
+        int link = k == K_X ? 0 : k == K_Y ? 1 : -1;
+        if (link >= 0 && g_info_page == 0 && link < (int)g_info_links.size()) open_path(g_info_links[link].second);
+        else if (k == K_LEFT && g_info_page > 0) g_info_page--;
         else if ((k == K_RIGHT || k == K_OK) && g_info_page + 1 < (int)g_info.size()) g_info_page++;
         else if (k == K_BACK || k == K_OK) g_mode = Mode::Menu;
         return;
@@ -3867,6 +3979,8 @@ static void draw_toast()
     text(g_toast.title, f_body, x + 70, y + 12, w - 84, 26);
     color(1, 1, 1, 0.75f * a);
     text(g_toast.text, f_small, x + 70, y + 38, w - 84, 24);
+    if (g_mode == Mode::Menu)   // clicked: what's new, as System > Check for updates
+        g_btns.push_back({rr.rect, [] { { std::lock_guard<std::mutex> l2(g_toast_m); g_toast.start = 0; } open_update(); }});
 }
 
 // What's new, as lines to draw: the release notes' Markdown made plain.
@@ -4560,7 +4674,29 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_MOUSEWHEEL:
         on_key(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? K_UP : K_DOWN);
         return 0;
+    case WM_MOUSEMOVE:
+        to_design(lp, g_mx, g_my);
+        return 0;
+    case WM_RBUTTONDOWN:     // Back, as Esc / B (and the mouse's own back button)
+        if (!g_capturing) on_key(K_BACK);
+        return 0;
+    case WM_XBUTTONDOWN:
+        if (GET_XBUTTON_WPARAM(wp) == XBUTTON1 && !g_capturing) on_key(K_BACK);
+        return TRUE;
     case WM_LBUTTONDOWN: {
+        {   // the buttons of the screen on top, the last drawn first
+            float x, y;
+            to_design(lp, x, y);
+            g_mx = x; g_my = y;
+            for (size_t i = g_btns.size(); i-- > 0;) {
+                const D2D1_RECT_F& r = g_btns[i].r;
+                if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+                auto f = g_btns[i].f;   // it may change the screen, and so the list
+                f();
+                return 0;
+            }
+        }
+        if (g_capturing) return 0;
         if (g_mode == Mode::Message) { g_mode = Mode::Menu; return 0; }
         if (g_mode == Mode::News) {   // What's new: its three buttons
             float x, y;
