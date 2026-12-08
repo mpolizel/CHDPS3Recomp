@@ -27,6 +27,7 @@ PORT_FILES = [
     "CMakeLists.txt", "cmake/PortExtensions.cmake", "main.cpp", "stubs.cpp",
     "port_extension.cpp", "port_extension.h", "guest_arena.h", "config.toml",
     "install.bat", "version.txt", "README.md", "LICENSE",
+    "app.rc", "assets/windows/recomp.ico",   # the game's icon, built in on the player's PC
     "recomplauncher.json", ".recomp.json",
     "tools/install.py", "tools/ps3crypt.py", "tools/build_prx.py",
 ]

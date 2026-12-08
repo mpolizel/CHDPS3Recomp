@@ -4783,7 +4783,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show)
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(inst, L"APPICON");
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));   // the Recomp Launcher's "R" (launcher.rc)
     wc.lpszClassName = L"CHDLauncher";
     RegisterClassW(&wc);
 
