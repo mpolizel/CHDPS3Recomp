@@ -3793,6 +3793,14 @@ static void update_status(const std::wstring& step)
     g_upd.done = g_upd.total = 0;
 }
 
+// Started by RecompLauncher (RECOMPLAUNCHER=1): it keeps the game up to date itself, so this
+// launcher neither looks for nor installs updates (its rule; a direct start still checks).
+static bool by_recomplauncher()
+{
+    const char* v = getenv("RECOMPLAUNCHER");
+    return v && strcmp(v, "1") == 0;
+}
+
 static void update_fail(const std::wstring& why)
 {
     std::lock_guard<std::mutex> lk(g_upd.m);
@@ -3901,6 +3909,10 @@ static void check_for_updates()
     }
     g_mode = Mode::Updating;
     std::thread([] {
+        if (by_recomplauncher()) {
+            update_fail(L"This game was started by RecompLauncher, which keeps it up to date: its updates are installed there.");
+            return;
+        }
         std::wstring err;
         std::string j = fetch_releases(err);
         if (!err.empty()) { update_fail(err); return; }
@@ -3939,6 +3951,7 @@ static void notify(wchar_t icon, const std::wstring& title, const std::wstring& 
 
 static void start_update_check()
 {
+    if (by_recomplauncher()) return;
     for (const Setting& s : g_settings)
         if (wcscmp(s.key, L"CheckUpdates") == 0 && cfg_get(s) == L"0") return;
     std::thread([] {
@@ -4389,6 +4402,7 @@ static unsigned long long tree_hash(const std::wstring& dir, const std::wstring&
 
 static void apply_update()
 {
+    if (by_recomplauncher()) return;
     stop_hosting();   // online\psnr.exe is one of the files the update replaces
     std::wstring url, latest;
     {
