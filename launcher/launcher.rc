@@ -3,6 +3,9 @@
 
 1 24 "launcher.manifest"
 
+// The Recomp Launcher's "R" (the first icon: Explorer, taskbar, window).
+1 ICON "../assets/windows/recomp.ico"
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     0,1,1,0
 PRODUCTVERSION  0,1,1,0
