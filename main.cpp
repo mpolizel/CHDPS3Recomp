@@ -363,7 +363,27 @@ static bool alloc_guest_vm(void)
 {
 #ifdef _WIN32
     AddVectoredExceptionHandler(1, vm_commit_veh);
-    vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
+    /* 4 GB aligned, as off Windows: the HLE turns host pointers back into guest
+     * addresses by keeping their low 32 bits, and tells the two apart by
+     * whether a value is below 4 GB. A plain VirtualAlloc(NULL) put the arena
+     * wherever Windows liked; on some PCs that was low and unaligned, and
+     * cellSaveDataAutoSave2 then read its directory name through the guest
+     * twice, got an empty string and wrote every save into the savedata
+     * folder itself, where the next boot never looked. Windows cannot release
+     * part of a reservation, so over-reserve, note the aligned address inside,
+     * release and reserve exactly there, retrying if something took it. */
+    for (int attempt = 0; attempt < 8 && !vm_base; attempt++) {
+        uint8_t* probe = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)(VM_SIZE + 0x100000000ull),
+                                                MEM_RESERVE, PAGE_NOACCESS);
+        if (!probe) break;
+        uintptr_t aligned = ((uintptr_t)probe + 0xFFFFFFFFull) & ~(uintptr_t)0xFFFFFFFFull;
+        VirtualFree(probe, 0, MEM_RELEASE);
+        vm_base = (uint8_t*)VirtualAlloc((void*)aligned, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
+    }
+    if (vm_base)
+        printf("[vm] guest arena at %p\n", (void*)vm_base);
+    else
+        fprintf(stderr, "[vm] could not reserve a 4 GB aligned guest arena\n");
     ppu_vm_size = 0;              /* the whole space is backed; no OOB guard needed */
 #else
     /* No vectored exception handlers off Windows, so the arena is mapped up

@@ -77,6 +77,58 @@ static void migrate_user(const char* savedata)
     FindClose(h);
 }
 
+/* Version 0.1.2 and earlier, on PCs where Windows placed the guest memory low
+ * (see alloc_guest_vm in main.cpp), wrote every save without its folder name:
+ * the files went straight into savedata/, and the next boot, looking in the
+ * named folder, found nothing and started a new save. Put those files back in
+ * the named folder. They are the player's latest progress, so they win; any
+ * save already in the folder is kept beside it, renamed, never deleted. */
+#define SAVE_DIR PORT_TITLE_ID "__CASTLEVANIA-HOD-SAVE"
+
+static void rescue_loose_save(const char* savedata)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s/USR-DATA", savedata);
+    DWORD a = GetFileAttributesA(path);
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) return;
+
+    char dir[MAX_PATH];
+    snprintf(dir, sizeof dir, "%s/" SAVE_DIR, savedata);
+    if (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        char kept[MAX_PATH];
+        snprintf(kept, sizeof kept, "%s.%04u%02u%02u-%02u%02u%02u", dir,
+                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        if (!MoveFileA(dir, kept)) {
+            printf("[save] could not set %s aside (error %lu); loose save left in %s\n",
+                   dir, GetLastError(), savedata);
+            return;
+        }
+        printf("[save] older save kept as %s\n", kept);
+    }
+    if (!CreateDirectoryA(dir, NULL)) {
+        printf("[save] could not create %s (error %lu)\n", dir, GetLastError());
+        return;
+    }
+
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof pattern, "%s/*", savedata);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        char from[MAX_PATH], to[MAX_PATH];
+        snprintf(from, sizeof from, "%s/%s", savedata, fd.cFileName);
+        snprintf(to, sizeof to, "%s/%s", dir, fd.cFileName);
+        if (!MoveFileA(from, to))
+            printf("[save] could not move %s (error %lu)\n", from, GetLastError());
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    printf("[save] save found loose in %s moved into %s\n", savedata, dir);
+}
+
 static void migrate_saves(void)
 {
     /* <gamedata>/dev_hdd0/home/<user>/savedata. gamedata is relative to the
@@ -94,6 +146,7 @@ static void migrate_saves(void)
         char savedata[MAX_PATH];
         snprintf(savedata, sizeof savedata, "%s/dev_hdd0/home/%s/savedata", root, fd.cFileName);
         migrate_user(savedata);
+        rescue_loose_save(savedata);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 }
