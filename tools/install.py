@@ -608,6 +608,44 @@ def add_dlc(path, rap_arg=None):
         say(f"installed DLC {cid}")
 
 
+LOCK_PATH = os.path.join(ROOT, "out", "install.lock")
+_lock = None
+
+
+def wait_for_other_setup():
+    """Only one setup may run in this folder at a time. Two at once (the
+    launcher's Update pressed again while a build is still going, or a run it
+    lost track of) compile the same files together and break each other's
+    build, and while one runs the other's ninja can't open .ninja_log ("opening
+    build log: Permission denied"). So hold a lock for the whole run, and if
+    another setup has it, wait for that one to finish and then carry on: the
+    steps it finished are skipped. The OS drops the lock when its holder exits,
+    even if it crashed, so it can't go stale."""
+    global _lock
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    _lock = open(LOCK_PATH, "a+b")
+
+    def try_lock():
+        try:
+            if os.name == "nt":
+                import msvcrt
+                _lock.seek(0)
+                msvcrt.locking(_lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    if try_lock():
+        return
+    say("Another setup of the game is still running in this folder: waiting for it to finish")
+    while not try_lock():
+        time.sleep(2)
+    say("the other setup finished; carrying on")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--pkg", help="the game's PKG (UP0101-NPUB30505_00-...)")
@@ -616,6 +654,8 @@ def main():
     ap.add_argument("--restart", action="store_true", help="redo every step")
     ap.add_argument("--dlc", help="add a DLC: its zip (.pkg + .rap), its .pkg, or a folder with both")
     a = ap.parse_args()
+
+    wait_for_other_setup()
 
     if a.dlc:
         try:
