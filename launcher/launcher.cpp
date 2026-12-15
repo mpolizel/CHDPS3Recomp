@@ -1676,11 +1676,10 @@ static void rpcn_create()
     });
 }
 
-static void rpcn_resend_token()
+static void rpcn_resend_now()
 {
-    if (!rpcn_ready()) { message(L"RPCN", L"Log in or create an account first."); return; }
-    std::wstring server = rpcn_server(), user = rpcn_get(L"User");
-    std::string pass = unprotect(rpcn_get(L"Password"));
+    std::wstring server = rpcn_server(), user = g_acct.user;
+    std::string pass = g_acct.pass;
     run_busy(L"RPCN", L"Asking " + server + L" to email the token again...", [=] {
         std::string host;
         uint16_t port;
@@ -1690,9 +1689,25 @@ static void rpcn_resend_token()
                              nullptr, nullptr, err, sizeof err);
         std::wstring why = widen(err);
         return std::function<void()>([=] {
-            message(L"RPCN", r == 1 ? L"Sent: look for RPCN's email, then use Play online and type the token when asked."
+            message(L"RPCN", r == 1 ? L"Sent: look for RPCN's email, then use Account > Log in and type the token when asked."
                                     : L"It didn't work: " + why + L".");
         });
+    });
+}
+
+// Asks for the name and password: an account is only saved after its first
+// login, and that login is what needs the token.
+static void rpcn_resend_token()
+{
+    text_entry(L"Send the token again", L"The name of the RPCN account whose token never came.",
+               g_acct.user.empty() ? rpcn_get(L"User") : g_acct.user, kNameChars, 16, [](const std::wstring& v) {
+        g_acct.user = trim(v);
+        if (!rpcn_name_ok(g_acct.user)) return;
+        text_entry(L"Password", L"The password of " + g_acct.user + L".", L"", L"", 64, [](const std::wstring& p) {
+            if (p.empty()) return;
+            g_acct.pass = narrow(p);
+            rpcn_resend_now();
+        }, true);
     });
 }
 

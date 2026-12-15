@@ -391,6 +391,26 @@ def apply_patches():
         print("patches/ps3recomp applied", file=f)
 
 
+def refresh_hle_table():
+    """Generate the table that connects the game's firmware calls to the
+    runtime's handlers. It depends on the runtime, not on the game, so every
+    build refreshes it: an update can add handlers, and with the table of the
+    first install the game never reaches them (online play stuck after joining
+    a team). The file is replaced only when it differs, so a build with nothing
+    new still has nothing to do."""
+    table = os.path.join(ROOT, "recompiled", "ppu_hle_nids.cpp")
+    new = os.path.join(ROOT, "out", "ppu_hle_nids.new.cpp")
+    os.makedirs(os.path.dirname(new), exist_ok=True)
+    run([PY, os.path.join(TOOLS, "gen_hle_nids.py"), "--all", "--out", new])
+    data = open(new, "rb").read()
+    if not os.path.isfile(table) or open(table, "rb").read() != data:
+        os.makedirs(os.path.dirname(table), exist_ok=True)
+        with open(table, "wb") as f:
+            f.write(data)
+        say("the table of firmware calls was updated")
+    os.remove(new)
+
+
 def step_lift_eboot(a):
     apply_patches()
     elf = os.path.join(DECRYPTED, "EBOOT.elf")
@@ -399,7 +419,7 @@ def step_lift_eboot(a):
          "--functions", os.path.join("out", "EBOOT.functions.json"),
          "--hle-stubs", os.path.join("out", "EBOOT.imports.json"),
          "--code-end", CODE_END, "--chunks", "32", "-o", "recompiled" + os.sep])
-    run([PY, os.path.join(TOOLS, "gen_hle_nids.py"), "--all", "--out", os.path.join("recompiled", "ppu_hle_nids.cpp")])
+    refresh_hle_table()
 
 
 def step_lift_prx(a):
@@ -444,6 +464,7 @@ def step_build(a):
     if os.name != "nt":
         raise InstallError("Building is only supported on Windows for now.")
     apply_patches()
+    refresh_hle_table()
     env = toolchain_env()
     if not os.path.isfile(os.path.join(BUILD_DIR, "build.ninja")):
         run(["cmake", "-S", ROOT, "-B", BUILD_DIR, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
