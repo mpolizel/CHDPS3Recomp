@@ -663,6 +663,14 @@ static void init_settings()
          {{L"0", L"Off"}, {L"1", L"On"}}, L"0", false},
         {L"Interface", L"EscQuits", L"Esc closes the game", 0xE711, L"Off keeps a stray Esc from closing the game.",
          {{L"0", L"No"}, {L"1", L"Yes"}}, L"0", false},
+        {L"Game", L"FoolsTablet", L"Fool's Tablet", 0xE95E,
+         L"The PS3 game drains the wearer's HP in two seconds. Ordinary poison takes 3 HP a second, as on the Xbox 360. "
+         L"For offline play: online rooms keep the original. Applies the next time the game starts.",
+         {{L"0", L"Original"}, {L"1", L"Ordinary poison"}}, L"0", true},
+        {L"Game", L"SimonFireball", L"Simon's fireball", 0xE945,
+         L"In the PS3 game, down, down-forward, forward and attack takes Simon's MP but no fireball comes out. This brings it back. "
+         L"For offline play: online rooms keep the original. Applies the next time the game starts.",
+         {{L"0", L"Original"}, {L"1", L"Works"}}, L"0", true},
     };
     std::vector<std::pair<std::wstring, std::wstring>> themes;
     for (const Theme& t : kThemes) themes.push_back({t.key, t.label});
@@ -2000,6 +2008,9 @@ static void build_menu()
         set.items.push_back({L"Interface", 0xE771, [] {
             return std::wstring(L"Show FPS, Esc in the game, and the menu's colour scheme");
         }, [group] { open_sub(L"Interface", group({L"Interface", L"Launcher"})); }});
+        set.items.push_back({L"Game", 0xE7FC, [] {
+            return std::wstring(L"Optional fixes to the game itself");
+        }, [group] { open_sub(L"Game", group({L"Game"})); }});
         set.items.push_back({L"Controls", 0xE765, [] {
             return std::wstring(L"Which device each player uses, and the keyboard's keys and each controller's "
                                 L"buttons. In the game: F1 settings, F11 or Alt+Enter fullscreen.");

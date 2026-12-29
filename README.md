@@ -155,7 +155,7 @@ Windows Defender's machine-learning check may flag an unsigned `CHDLauncher.exe`
 
 ## Settings
 
-Open them in the launcher under **Settings** (grouped as on the PS3 into **Display**, **Sound**, **Interface** and **Controls**, each setting with its current value beside it), or press **F1** in the game to open them over it, with **Back to game** at the top. They are saved in `config.ini` in the game's folder.
+Open them in the launcher under **Settings** (grouped as on the PS3 into **Display**, **Sound**, **Interface**, **Game** and **Controls**, each setting with its current value beside it), or press **F1** in the game to open them over it, with **Back to game** at the top. They are saved in `config.ini` in the game's folder.
 
 | Setting | Choices | Takes effect |
 |---|---|---|
@@ -168,6 +168,8 @@ Open them in the launcher under **Settings** (grouped as on the PS3 into **Displ
 | VSync | On, Off | next start |
 | Show FPS | Off, On (in the title) | right away |
 | Esc closes the game | No, Yes | right away |
+| Fool's Tablet | Original, Ordinary poison (3 HP a second, as on the Xbox 360, instead of the whole bar in two seconds; offline only) | next start |
+| Simon's fireball | Original (it takes his MP and nothing comes out), Works (offline only; Simon's DLC is needed to play as him) | next start |
 | Controls | Each player's device; the keyboard's keys and each controller's buttons | next start |
 
 While the settings are open over the game, the controller doesn't reach the game.
@@ -369,6 +371,7 @@ Keyboard: Enter = Start, Tab = Select, arrows = D-pad/left stick, Z = Cross (con
 - `PAD_FOCUS_ONLY=1` (runtime patch): the controller only reaches the game while its window is in front, as the keyboard already did.
 - [src/port_debug.c](src/port_debug.c): `CHD_DEBUG=<file>` starts a debug console that reads commands from that file and writes the answers to `<file>.out`: `mem <ea> [len]`, `dump <ea> <len> <host path>`, `poke8 <ea> <val>` (addresses in hex) and `trophy <id>`.
 - [src/port_mods.c](src/port_mods.c): the `mods` folder. It lists the files once at start, and the runtime asks it for each path it opens (`ps3_vfs_override`, in the runtime patch).
+- [src/port_fixes.c](src/port_fixes.c): optional fixes to the game, off by default. For the Fool's Tablet and Simon's fireball, `patch_translated_code` in [tools/install.py](tools/install.py) adds one call each to the translated code on every build (building by hand skips them, and the settings then do nothing).
 - [tools/capture_window.ps1](tools/capture_window.ps1), [tools/flicker_probe.ps1](tools/flicker_probe.ps1): screenshot the game window; sample frames to spot flicker.
 - `RSX_CAP=<frame>:1 RSX_CAP_DIR=out\rsxcap`: the backend's frame capture (every draw, texture format and render target of one frame).
 

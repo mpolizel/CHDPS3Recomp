@@ -411,6 +411,57 @@ def refresh_hle_table():
     os.remove(new)
 
 
+# (fix, the function, the line the call goes after, the call), src/port_fixes.c
+TRANSLATED_CODE_FIXES = (
+    ("Fool's Tablet", "func_0023C3B0",
+     "        vm_write32(ctx->gpr[31] + 0xAFC, ctx->gpr[4]);\n", "port_fix_tablet"),
+    ("Simon's fireball", "func_006AC748", "loc_006AC974:\n", "port_fix_simon"),
+)
+
+
+def patch_translated_code():
+    """Add the calls of src/port_fixes.c to the translated game code. Every
+    build checks, so an update reaches an installed game without translating it
+    again; only the files changed are compiled anew. If a place isn't found the
+    game still builds, without that fix."""
+    d = os.path.join(ROOT, "recompiled")
+    todo = list(TRANSLATED_CODE_FIXES)
+    for name in sorted(os.listdir(d)):
+        if not todo:
+            break
+        if not re.fullmatch(r"ppu_recomp_\d+\.cpp", name):
+            continue
+        path = os.path.join(d, name)
+        with open(path, encoding="utf-8", newline="") as f:
+            src = f.read()
+        nl = "\r\n" if "\r\n" in src else "\n"
+        changed = False
+        for fix in list(todo):
+            title, func, line, call = fix
+            start = src.find(nl + "void " + func + "(ppu_context* ctx) {")
+            if start < 0:
+                continue
+            end = src.find(nl + "}" + nl, start)
+            body = src[start:end]
+            if call + "(ctx);" in body:
+                todo.remove(fix)
+                continue
+            line = line.replace("\n", nl)
+            if body.count(line) != 1:
+                continue
+            todo.remove(fix)
+            body = body.replace(line, line + "        " + call + "(ctx);   /* src/port_fixes.c */" + nl)
+            decl = nl + "extern \"C\" void " + call + "(ppu_context* ctx);"
+            src = src[:start] + decl + body + src[end:]
+            changed = True
+            say("the fix for %s was added to the game code" % title)
+        if changed:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(src)
+    for title, _, _, _ in todo:
+        say("the place for the fix of %s was not found; the game is built without it" % title)
+
+
 def step_lift_eboot(a):
     apply_patches()
     elf = os.path.join(DECRYPTED, "EBOOT.elf")
@@ -465,6 +516,7 @@ def step_build(a):
         raise InstallError("Building is only supported on Windows for now.")
     apply_patches()
     refresh_hle_table()
+    patch_translated_code()
     env = toolchain_env()
     if not os.path.isfile(os.path.join(BUILD_DIR, "build.ninja")):
         run(["cmake", "-S", ROOT, "-B", BUILD_DIR, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
