@@ -88,7 +88,7 @@ def audit(stage):
 
 def main():
     version = open(os.path.join(ROOT, "version.txt")).read().strip()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not re.fullmatch(r"\d\.\d\.\d", version):
         sys.exit(f"version.txt should read like 0.0.1, not {version!r}")
     name = f"CHDPS3Recomp-v{version}-windows-x64"
 
