@@ -671,6 +671,10 @@ static void init_settings()
          L"In the PS3 game, down, down-forward, forward and attack takes Simon's MP but no fireball comes out. This brings it back. "
          L"For offline play: online rooms keep the original. Applies the next time the game starts.",
          {{L"0", L"Original"}, {L"1", L"Works"}}, L"0", true},
+        {L"Game", L"MariaMpRegen", L"Maria's MP recovery", 0xE72C,
+         L"In the PS3 game Maria gets back 1 MP a second, half of what Shanoa, Charlotte and Yoko do. This gives her 2, as players "
+         L"report for the Xbox 360. For offline play: online rooms keep the original. Applies the next time the game starts.",
+         {{L"0", L"Original"}, {L"1", L"2 MP a second"}}, L"0", true},
     };
     std::vector<std::pair<std::wstring, std::wstring>> themes;
     for (const Theme& t : kThemes) themes.push_back({t.key, t.label});

@@ -170,6 +170,7 @@ Open them in the launcher under **Settings** (grouped as on the PS3 into **Displ
 | Esc closes the game | No, Yes | right away |
 | Fool's Tablet | Original, Ordinary poison (3 HP a second, as on the Xbox 360, instead of the whole bar in two seconds; offline only) | next start |
 | Simon's fireball | Original (it takes his MP and nothing comes out), Works (offline only; Simon's DLC is needed to play as him) | next start |
+| Maria's MP recovery | Original (1 MP a second), 2 MP a second (like Shanoa, Charlotte and Yoko, and as players report for the Xbox 360; offline only; Maria's DLC is needed to play as her) | next start |
 | Controls | Each player's device; the keyboard's keys and each controller's buttons | next start |
 
 While the settings are open over the game, the controller doesn't reach the game.

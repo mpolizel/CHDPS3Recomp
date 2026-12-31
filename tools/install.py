@@ -432,7 +432,9 @@ def patch_translated_code():
         if not re.fullmatch(r"ppu_recomp_\d+\.cpp", name):
             continue
         path = os.path.join(d, name)
-        with open(path, encoding="utf-8", newline="") as f:
+        # The translator writes in the PC's own encoding (a dash is byte 0x97 on
+        # most, not UTF-8). latin-1 takes any byte and gives it back unchanged.
+        with open(path, encoding="latin-1", newline="") as f:
             src = f.read()
         nl = "\r\n" if "\r\n" in src else "\n"
         changed = False
@@ -456,7 +458,7 @@ def patch_translated_code():
             changed = True
             say("the fix for %s was added to the game code" % title)
         if changed:
-            with open(path, "w", encoding="utf-8", newline="") as f:
+            with open(path, "w", encoding="latin-1", newline="") as f:
                 f.write(src)
     for title, _, _, _ in todo:
         say("the place for the fix of %s was not found; the game is built without it" % title)

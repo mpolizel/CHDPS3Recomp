@@ -33,6 +33,8 @@ extern int ppu_guest_call_ct_checked(uint32_t code, uint32_t toc,
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t* result);
 
+extern void port_fix_module(const char* path, uint32_t base);   /* port_fixes.c */
+
 #define PRX_ERROR_UNKNOWN_MODULE 0x8001112Eu   /* CELL_PRX_ERROR_UNKNOWN_MODULE */
 #define PRX_ID_BASE              0x23000000u   /* ids look like the kernel's */
 
@@ -82,6 +84,7 @@ static int load_image(const chd_prx_module* m)
     if (got < m->size) memset(buf + got, 0, m->size - got);
     memcpy(vm_base + m->base, buf, m->size);
     free(buf);
+    port_fix_module(m->path, m->base);
     printf("[port_prx] image %s: read %zu/%u bytes, module_start OPD word = 0x%08X\n",
            path, got, m->size, m->module_start ? vm_read32(m->module_start) : 0);
     for (uint64_t i = 0; i < *m->func_count; i++)

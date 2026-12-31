@@ -14,6 +14,11 @@
  * his DLC's weaponskillset) then finds no shot. The fix has the game register
  * that module too, after all the others, so their numbers don't change.
  *
+ * Maria's MP (MariaMpRegen=1). Each character's module holds the MP it gets
+ * back per second: 2 for Shanoa, Charlotte and Yoko, 1 for the others. Maria
+ * has 1 on the PS3 and, players report, 2 on the Xbox 360. The fix puts 2 in
+ * her module when the game loads it (port_fix_module, called by port_prx.c).
+ *
  * tools/install.py puts the calls to port_fix_tablet and port_fix_simon in
  * the translated code (patch_translated_code).
  *
@@ -29,11 +34,12 @@
 void port_fixes_start(void);
 void port_fix_tablet(ppu_context* ctx);
 void port_fix_simon(ppu_context* ctx);
+void port_fix_module(const char* path, uint32_t base);
 
 #define PLAYER_POISON_INTERVAL 0xB08u          /* float, seconds between hits */
 #define ONE_SECOND             0x3F800000u     /* 1.0f */
 
-static int s_tablet, s_simon;
+static int s_tablet, s_simon, s_maria;
 static volatile int s_online;
 
 void port_fix_tablet(ppu_context* ctx)         /* r31 = the player */
@@ -111,10 +117,39 @@ void port_fix_simon(ppu_context* ctx)
     fprintf(stderr, "[fixes] Simon's fireball: %s%c", (uint8_t)r ? "registered" : "the module did not load", 10);
 }
 
+/* The start of a character module's constants: 90.0, 580.0, MP per second. The
+ * game copies the last one when it creates the character. */
+#define MODULE_CONSTANTS 0x144u
+#define MARIA_MODULE     "/dllmaria.ppu.prx"
+#define TWO_PER_SECOND   0x40000000u           /* 2.0f */
+
+static volatile uint32_t s_maria_regen;        /* where hers is, once loaded */
+
+static void maria_regen(int fixed)
+{
+    if (s_maria_regen) vm_write32(s_maria_regen, fixed ? TWO_PER_SECOND : ONE_SECOND);
+}
+
+/* A module's image was just copied to base; nothing in it has run yet. */
+void port_fix_module(const char* path, uint32_t base)
+{
+    const size_t n = strlen(path), m = sizeof MARIA_MODULE - 1;
+    if (!s_maria || n < m || strcmp(path + n - m, MARIA_MODULE) != 0) return;
+    const u32 c = base + MODULE_CONSTANTS;
+    if (vm_read32(c) != 0x42B40000u || vm_read32(c + 4) != 0x44110000u || vm_read32(c + 8) != ONE_SECOND) {
+        fprintf(stderr, "[fixes] Maria's MP: her module is not the one expected, left as it is%c", 10);
+        return;
+    }
+    s_maria_regen = c + 8;
+    maria_regen(!s_online);
+    fprintf(stderr, "[fixes] Maria's MP: %s%c", s_online ? "1 a second (online room)" : "2 a second", 10);
+}
+
 static void set_online(int online)
 {
     s_online = online;
     simon_show(!online);
+    maria_regen(!online);
 }
 
 #ifdef _WIN32
@@ -143,7 +178,8 @@ void port_fixes_start(void)
 {
     s_tablet = GetPrivateProfileIntA("Game", "FoolsTablet", 0, ".\\config.ini") != 0;
     s_simon = GetPrivateProfileIntA("Game", "SimonFireball", 0, ".\\config.ini") != 0;
-    if (!s_tablet && !s_simon) return;         /* nothing is touched */
+    s_maria = GetPrivateProfileIntA("Game", "MariaMpRegen", 0, ".\\config.ini") != 0;
+    if (!s_tablet && !s_simon && !s_maria) return;         /* nothing is touched */
     ps3_hle_register_ctx(0xE7A3BC7Au, "sceNpMatching2CreateJoinRoom", create_join_room);
     ps3_hle_register_ctx(0x5721E711u, "sceNpMatching2JoinRoom", join_room);
     ps3_hle_register_ctx(0x1F372697u, "sceNpMatching2LeaveRoom", leave_room);
